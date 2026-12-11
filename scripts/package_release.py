@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import zipfile
 
 ROOT_MODULES = (
@@ -49,6 +50,18 @@ def build(root: Path, destination: Path, tag: str | None = None) -> str:
             compile(path.read_text(encoding="utf-8"), str(path), "exec")
         elif path.suffix == ".json":
             json.loads(path.read_text(encoding="utf-8"))
+    for name, size in (("icon.png", 256), ("icon@2x.png", 512)):
+        path = root / "brand" / name
+        if not path.is_file():
+            raise ValueError(f"Missing required brand image: {name}")
+        header = path.read_bytes()[:33]
+        if (
+            len(header) != 33
+            or header[:8] != b"\x89PNG\r\n\x1a\n"
+            or header[12:16] != b"IHDR"
+            or struct.unpack(">II", header[16:24]) != (size, size)
+        ):
+            raise ValueError(f"Brand image {name} must be a {size}x{size} PNG")
     destination.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as archive:
         for path in sorted(files):

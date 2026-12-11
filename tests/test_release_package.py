@@ -2,8 +2,10 @@
 
 import json
 from pathlib import Path
+import struct
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 from scripts.package_release import build, PACKAGES, ROOT_MODULES
@@ -25,6 +27,11 @@ class ReleasePackageTests(unittest.TestCase):
                 for package in ("control", "models", "planning", "telemetry"):
                     self.assertIn(f"{package}/__init__.py", names)
                 self.assertIn("brand/icon.png", names)
+                self.assertIn("brand/icon@2x.png", names)
+                for image, size in (("icon.png", 256), ("icon@2x.png", 512)):
+                    header = archive.read(f"brand/{image}")
+                    self.assertEqual(struct.unpack(">II", header[16:24]), (size, size))
+                    self.assertEqual(header[25], 6)  # RGBA: transparency is preserved.
                 self.assertIn("translations/en.json", names)
                 self.assertFalse(any(name.startswith(("tests/", "scripts/", ".git", "hems/"))
                                      or "__pycache__" in name or name.endswith(".pyc")
@@ -36,6 +43,21 @@ class ReleasePackageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "must match"):
                 build(ROOT, output, "99.99.99")
             self.assertFalse(output.exists())
+
+    def test_incorrect_brand_sizes_block_release_packaging(self):
+        read_bytes = Path.read_bytes
+        for name in ("icon.png", "icon@2x.png"):
+            with self.subTest(image=name), tempfile.TemporaryDirectory() as temporary:
+                output = Path(temporary) / "hems.zip"
+                def wrong_size(path):
+                    data = read_bytes(path)
+                    if path == ROOT / "brand" / name:
+                        return data[:16] + struct.pack(">II", 1254, 1254) + data[24:]
+                    return data
+                with patch.object(Path, "read_bytes", wrong_size):
+                    with self.assertRaisesRegex(ValueError, "must be a .* PNG"):
+                        build(ROOT, output)
+                self.assertFalse(output.exists())
 
     def test_missing_runtime_file_fails_before_producing_archive(self):
         with tempfile.TemporaryDirectory() as temporary:

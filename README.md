@@ -410,7 +410,7 @@ To publish the first release:
 2. Open **Actions > Validate and release HEMS > Run workflow**.
 3. Select **main** and run it.
 4. Wait for validation and publishing to finish. The workflow creates the tag and
-   GitHub release using the version in `manifest.json` (currently `0.7.10`), attaches
+   GitHub release using the version in `manifest.json` (currently `0.7.11`), attaches
    `hems.zip`, and generates release notes. Review those notes for onboarding or
    migration instructions before asking others to install.
 
@@ -419,7 +419,7 @@ push, and run the workflow again. Existing releases are left unchanged; rerunnin
 the same version does not replace its files. Normal pushes to `main` only validate
 the code and do not publish a release.
 
-Alternatively, push a version tag such as `0.7.11` on the version-bump commit.
+Alternatively, push a version tag such as `0.7.12` on the version-bump commit.
 The tag must match `manifest.json` exactly, without a `v` prefix. The workflow
 tests that tagged code and publishes its release automatically.
 
@@ -431,7 +431,13 @@ organization settings. Actions are pinned to specific commits.
 To validate the package locally:
 
 ```sh
-python scripts/package_release.py --tag 0.7.10
+python scripts/package_release.py --tag 0.7.11
 ```
 
 The result is `dist/hems.zip`. That generated directory is ignored by Git.
+
+Brand assets are `brand/icon.png` (256x256) and `brand/icon@2x.png` (512x512),
+with transparent backgrounds. Packaging checks their sizes and includes both
+files. Installed Home Assistant branding and the Marketplace catalog's branding
+are separate; a custom repository added by link may still show a placeholder in
+the Marketplace listing.
