@@ -290,7 +290,24 @@ selection afterward: those mappings are stored as entity-ID strings. Marstek
 bindings are discovered again at integration setup. HEMS's own entity unique IDs
 are stable across the refactors described by this repository.
 
-### Deploy an update
+### Install or update through Marketplace
+
+After a GitHub release is published, open **Settings > Marketplace > Add from
+link** and enter `https://github.com/nassereb/ha-hems`. Connect GitHub if prompted,
+then install HEMS. The repository must be public. Marketplace installs the
+`hems.zip` release asset; tests, development scripts, and GitHub workflows are
+not part of that installation. Restart Home Assistant after updating HEMS.
+
+For an existing manual installation, first press **Stop HEMS**, let top-up release
+control, and back up the Home Assistant configuration and deployed HEMS folder.
+Move the old code folder outside `custom_components`, install the release through
+Marketplace, and restart. Keep the existing HEMS integration entry and `.storage`
+configuration. Check logs, readings, and settings before re-enabling control.
+
+Later releases appear through Marketplace's update entity. Install the update,
+restart Home Assistant, and re-enable the controls you use after checking readings.
+
+### Deploy manually
 
 The integration belongs at `/config/custom_components/hems/`. If you use a
 Windows network share, open the equivalent folder on your Home Assistant host.
@@ -380,3 +397,41 @@ executor code is real.
 
 **These tests do not establish full Home Assistant startup or hardware behavior.**
 Verify those in the deployed installation before relying on live operation.
+
+### Publish a release
+
+The workflow in [release.yml](.github/workflows/release.yml) validates every push
+to `main` and pull request. It runs the unit tests and builds an integration-only
+ZIP. Publishing is a separate job that runs only after validation succeeds.
+
+To publish the first release:
+
+1. Push the release setup commit to GitHub: `git push origin main`.
+2. Open **Actions > Validate and release HEMS > Run workflow**.
+3. Select **main** and run it.
+4. Wait for validation and publishing to finish. The workflow creates the tag and
+   GitHub release using the version in `manifest.json` (currently `0.7.10`), attaches
+   `hems.zip`, and generates release notes. Review those notes for onboarding or
+   migration instructions before asking others to install.
+
+For each later release, update `manifest.json` to a new `X.Y.Z` version, commit,
+push, and run the workflow again. Existing releases are left unchanged; rerunning
+the same version does not replace its files. Normal pushes to `main` only validate
+the code and do not publish a release.
+
+Alternatively, push a version tag such as `0.7.11` on the version-bump commit.
+The tag must match `manifest.json` exactly, without a `v` prefix. The workflow
+tests that tagged code and publishes its release automatically.
+
+The workflow uses GitHub's built-in `GITHUB_TOKEN` with release-write permission
+only in the publishing job; no personal access token or extra repository secret
+is needed. GitHub Actions must be enabled and permitted by your repository or
+organization settings. Actions are pinned to specific commits.
+
+To validate the package locally:
+
+```sh
+python scripts/package_release.py --tag 0.7.10
+```
+
+The result is `dist/hems.zip`. That generated directory is ignored by Git.

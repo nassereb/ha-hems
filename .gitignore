@@ -8,6 +8,7 @@ venv/
 .mypy_cache/
 .coverage
 htmlcov/
+dist/
 
 # Local secrets and Home Assistant runtime storage
 .env

@@ -1,9 +1,10 @@
 {
   "domain": "hems",
   "name": "HEMS",
-  "codeowners": [],
+  "codeowners": ["@nassereb"],
   "config_flow": true,
-  "documentation": "https://www.home-assistant.io/docs/energy/",
+  "documentation": "https://github.com/nassereb/ha-hems",
+  "issue_tracker": "https://github.com/nassereb/ha-hems/issues",
   "integration_type": "service",
   "iot_class": "local_push",
   "requirements": [],
