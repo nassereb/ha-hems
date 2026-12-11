@@ -213,7 +213,8 @@ Its current rules are:
 - Weekdays: **22:00-07:00**; weekends: all day, using Home Assistant's local time.
 - Configurable **100-2500 W** (default **800 W**), one battery at a time, starting
   with the lowest charge percentage. A stricter native charge limit still applies.
-- Up to **5 percentage points** per step, toward a **40%** target.
+- Up to **5 percentage points** per step, toward the configurable **10-100%**
+  target (default **40%**).
 - Requires the expected controls on all three batteries, an idle eligible fleet,
   reliable readings, and enough quarter-hour import headroom.
 
@@ -227,7 +228,7 @@ Top-up enabled + within its time window + batteries ready + import headroom
                      Reassess before continuing
 ```
 
-The time window and 40% target are currently defined in code. The meter's tariff
+The time window is currently defined in code. The meter's tariff
 register does not prove that these hours match your electricity contract.
 Set **Off-peak top-up charging power** on the HEMS device to change the requested
 charging power. The value is saved across restarts. If a charging step is already
@@ -235,6 +236,12 @@ active, it finishes or releases control using its original power; the next step
 uses the new setting. The top-up switch attributes show the configured and active
 power separately. Changing this setting does not enable top-up or disarm ordinary
 automatic battery management.
+Set **Off-peak top-up target charge** on the HEMS device to change the charge
+percentage. It is saved across restarts. Lowering it during charging wakes the
+controller and releases control if the battery is already at or above the new
+target. Raising it leaves the current five-point step unchanged and allows later
+steps toward the higher target. Native battery cutoffs are not raised by this
+setting. Changing the target does not enable top-up or disarm ordinary discharge.
 The separate **Grid charging SOC target** setting belongs to the modeled charging
 policy; it does not change this top-up target.
 Live discharge commands wait while HEMS top-up owns battery control or is
@@ -410,7 +417,7 @@ To publish the first release:
 2. Open **Actions > Validate and release HEMS > Run workflow**.
 3. Select **main** and run it.
 4. Wait for validation and publishing to finish. The workflow creates the tag and
-   GitHub release using the version in `manifest.json` (currently `0.7.11`), attaches
+   GitHub release using the version in `manifest.json` (currently `0.7.12`), attaches
    `hems.zip`, and generates release notes. Review those notes for onboarding or
    migration instructions before asking others to install.
 
@@ -419,7 +426,7 @@ push, and run the workflow again. Existing releases are left unchanged; rerunnin
 the same version does not replace its files. Normal pushes to `main` only validate
 the code and do not publish a release.
 
-Alternatively, push a version tag such as `0.7.12` on the version-bump commit.
+Alternatively, push a version tag such as `0.7.13` on the version-bump commit.
 The tag must match `manifest.json` exactly, without a `v` prefix. The workflow
 tests that tagged code and publishes its release automatically.
 
@@ -431,7 +438,7 @@ organization settings. Actions are pinned to specific commits.
 To validate the package locally:
 
 ```sh
-python scripts/package_release.py --tag 0.7.11
+python scripts/package_release.py --tag 0.7.12
 ```
 
 The result is `dist/hems.zip`. That generated directory is ignored by Git.

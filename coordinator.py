@@ -29,6 +29,7 @@ from .const import (
     DOMAIN,
     RECONCILE_INTERVAL,
     TOP_UP_POWER,
+    TOP_UP_TARGET,
 )
 from .telemetry.collector import HemsTelemetry
 from .telemetry.marstek import NativeSettingChange
@@ -87,6 +88,7 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
         self.top_up = OffPeakTopUp(
             hass, self.telemetry.marstek, adapter, local_tz, self._queue_refresh,
             charge_w=number_value(entry.options, TOP_UP_POWER),
+            target_soc=number_value(entry.options, TOP_UP_TARGET),
         )
         self.battery_control = BatteryControlManager(
             hass, entry, telemetry=self.telemetry.marstek,
@@ -115,12 +117,13 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
         recovery = Recovery.from_options(options.get(RECOVERY_OPTIONS))
         target = number_value(options, CAPACITY_TARGET)
         top_up_power = NUMBERS[TOP_UP_POWER].validate(number_value(options, TOP_UP_POWER))
+        top_up_target = NUMBERS[TOP_UP_TARGET].validate(number_value(options, TOP_UP_TARGET))
         self.battery_control.disarm_for_policy_change(options)
         if not self.hass.config_entries.async_update_entry(self.config_entry, options=options):
             return
         self._capacity.configure_target(target)
         self.simulation.configure(policy, recovery)
-        self.top_up.configure(top_up_power)
+        self.top_up.configure(top_up_power, target_soc=top_up_target)
         if self._scheduled is not None:
             self._scheduled.cancel()
             self._scheduled = None

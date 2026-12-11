@@ -1,6 +1,7 @@
-"""Configurable real top-up power: settings, admission, commands, and safe release."""
+"""Configurable top-up power/target: settings, admission, commands, and safe release."""
 
 import support  # noqa: F401
+import asyncio
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
@@ -9,14 +10,14 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from ha_boundaries import home_assistant_boundaries
 from test_pipelines import NOW, UNIT, assessment
-from hems.const import DEFAULT_TOP_UP_POWER_W, TOP_UP_POWER
+from hems.const import DEFAULT_TOP_UP_POWER_W, TOP_UP_POWER, TOP_UP_TARGET
 from hems.models.readings import Reading
 from hems.settings import number_value, update_number
 from hems.planning.capacity import Risk
 
 with home_assistant_boundaries():
     from homeassistant.exceptions import HomeAssistantError
-    from hems.control.top_up import OffPeakTopUp, TopUpFrame
+    from hems.control.top_up import OffPeakTopUp, TopUpFrame, next_battery
     from hems.control.executor import MarstekServiceAdapter
     from hems.telemetry.marstek import TopUpControls
 
@@ -63,6 +64,69 @@ class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(frame(grid=2200).has_headroom(NOW, 300, charge_w=500))
         self.assertFalse(frame(grid=2200).has_headroom(NOW, 300, charge_w=800))
         self.assertFalse(frame().has_headroom(NOW + timedelta(seconds=21), charge_w=500))
+
+    def test_target_default_bounds_and_atomic_configuration(self):
+        self.assertEqual(number_value({}, TOP_UP_TARGET), 40)
+        self.assertEqual(self.top_up.target_soc, 40)
+        for value in (10, 40, 67, 100):
+            self.assertEqual(number_value(update_number({}, TOP_UP_TARGET, value), TOP_UP_TARGET), value)
+        for invalid in (0, 9, 101, 60.5, True, float('nan'), float('inf')):
+            with self.subTest(value=invalid), self.assertRaises(ValueError):
+                self.top_up.configure(600, target_soc=invalid)
+            self.assertEqual(self.top_up.configured_charge_w, 500)
+            self.assertEqual(self.top_up.target_soc, 40)
+
+    def test_target_changes_eligibility_and_clamps_the_last_step(self):
+        units = tuple(replace(unit, soc=70) for unit in frame().batteries)
+        self.assertIsNone(next_battery(units))
+        self.assertEqual(next_battery(units, 80), ('0', 75))
+        self.assertEqual(next_battery(units, 73), ('0', 73))
+        self.assertIsNone(next_battery(units, 70))
+        invalid = (replace(units[0], soc=None), replace(units[1], soc=-1), units[2])
+        self.assertEqual(next_battery(invalid, 80), ('2', 75))
+
+    def test_completion_status_uses_configured_target(self):
+        self.top_up.configure(500, target_soc=67)
+        self.top_up.enabled = True
+        self.top_up._value = Mock(return_value='off')
+        complete = replace(frame(), batteries=tuple(
+            replace(unit, soc=70) for unit in frame().batteries))
+        self.top_up.observe(complete)
+        self.assertEqual(self.top_up.status, 'All batteries at or above 67%')
+        self.assertIsNone(self.top_up._task)
+
+    async def test_lowering_target_stops_an_active_step_without_a_sensor_update(self):
+        self.top_up.enabled = True
+        self.top_up._owned = '0'
+        self.top_up._session_charge_w = 500
+        self.top_up._in_window = Mock(return_value=True)
+        self.top_up._fleet_idle = Mock(return_value=True)
+        self.top_up._prepare_charge_limit = AsyncMock(return_value=500)
+        self.top_up._wait = AsyncMock()
+        self.top_up._write = AsyncMock(return_value=NOW)
+        self.top_up._confirmed = Mock(return_value=True)
+        self.top_up._power_confirmed = Mock(return_value=True)
+        self.top_up._charge_ceiling_is_set = Mock(return_value=True)
+        values = {CONTROLS.control: 'on', CONTROLS.mode: 'charge', CONTROLS.power: '500'}
+        self.top_up._value = Mock(side_effect=lambda entity, now: values[entity])
+        self.top_up._release = AsyncMock()
+        task = asyncio.create_task(self.top_up._run('0', 25))
+        await asyncio.sleep(0)
+        self.assertFalse(task.done())
+        self.assertEqual(self.top_up.status, 'Charging')
+        self.top_up.configure(500, target_soc=15)  # Battery is already at 20%.
+        await asyncio.wait_for(task, timeout=1)
+        self.top_up._release.assert_awaited_once_with('0', CONTROLS)
+        self.assertFalse(self.top_up._blocked)
+
+    async def test_lowered_target_prevents_a_queued_step_from_starting(self):
+        self.top_up._owned = '0'
+        self.top_up._may_continue = Mock(return_value=True)
+        self.top_up._write = AsyncMock()
+        self.top_up.configure(500, target_soc=15)
+        await self.top_up._run('0', 25)
+        self.top_up._write.assert_not_awaited()
+        self.assertIsNone(self.top_up._owned)
 
     def test_start_captures_power_and_changes_apply_to_next_step(self):
         def create_task(coro, name):

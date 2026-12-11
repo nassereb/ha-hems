@@ -9,7 +9,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import HemsConfigEntry
-from .const import DOMAIN, TOP_UP_POWER
+from .const import DOMAIN, TOP_UP_POWER, TOP_UP_TARGET
 from .coordinator import HemsCoordinator
 from .settings import NUMBERS, UNIT_CAP, number_value, update_number
 
@@ -70,7 +70,7 @@ class HemsNumber(CoordinatorEntity[HemsCoordinator], NumberEntity):
     def extra_state_attributes(self) -> dict:
         device = self._device()
         return {
-            "simulation_only": self._key not in {"emergency_soc_reserve", TOP_UP_POWER},
+            "simulation_only": self._key not in {"emergency_soc_reserve", TOP_UP_POWER, TOP_UP_TARGET},
             "selected_battery": self.coordinator.telemetry.marstek.names.get(device),
         }
 

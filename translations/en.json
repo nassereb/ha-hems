@@ -251,6 +251,7 @@
     "number": {
       "capacity_target_w": { "name": "Quarter-hour import target" },
       "top_up_charge_power_w": { "name": "Off-peak top-up charging power" },
+      "top_up_target_soc": { "name": "Off-peak top-up target charge" },
       "operational_import_w": { "name": "Operational grid import target" },
       "discharge_threshold_w": { "name": "Discharge activation threshold" },
       "discharge_hysteresis_w": { "name": "Discharge hysteresis" },

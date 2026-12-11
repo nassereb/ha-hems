@@ -178,11 +178,14 @@ class TelemetryTests(unittest.TestCase):
             entry.options = options
             return True
         self.hass.config_entries = SimpleNamespace(async_update_entry=Mock(side_effect=save))
-        coordinator.update_simulation_options({**OPTIONS, 'top_up_charge_power_w': 500})
+        coordinator.update_simulation_options({
+            **OPTIONS, 'top_up_charge_power_w': 500, 'top_up_target_soc': 75})
         self.assertEqual(coordinator.config_entry.options['top_up_charge_power_w'], 500)
         self.assertEqual(coordinator.top_up.configured_charge_w, 500)
+        self.assertEqual(coordinator.top_up.target_soc, 75)
         reloaded = HemsCoordinator(self.hass, coordinator.config_entry)
         self.assertEqual(reloaded.top_up.configured_charge_w, 500)
+        self.assertEqual(reloaded.top_up.target_soc, 75)
         self.assertFalse(reloaded.top_up.enabled)
 
     def test_refresh_collects_once_and_shares_values_with_simulation_and_live(self):

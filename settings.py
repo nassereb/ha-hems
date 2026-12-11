@@ -9,7 +9,7 @@ from .models.appliances import RECOVERY_BOUNDS, RECOVERY_DEFAULTS, RECOVERY_OPTI
 from .models.battery import EMERGENCY_SOC, GRID_SOC, SOLAR_SOC, UNIT_LIMIT_W
 from .const import (
     CAPACITY_TARGET, DEFAULT_CAPACITY_TARGET_W, DEFAULT_TOP_UP_POWER_W,
-    MAX_TOP_UP_POWER_W, TOP_UP_POWER,
+    MAX_TOP_UP_POWER_W, TOP_UP_POWER, DEFAULT_TOP_UP_TARGET_SOC, TOP_UP_TARGET,
 )
 
 BATTERY_LIMITS = "simulation_battery_limits"
@@ -47,6 +47,7 @@ POLICY_NUMBERS = {
 NUMBERS = {
     CAPACITY_TARGET: NumberSetting(DEFAULT_CAPACITY_TARGET_W, 100, 50_000, "W"),
     TOP_UP_POWER: NumberSetting(DEFAULT_TOP_UP_POWER_W, 100, MAX_TOP_UP_POWER_W, "W"),
+    TOP_UP_TARGET: NumberSetting(DEFAULT_TOP_UP_TARGET_SOC, 10, 100, "%"),
     **POLICY_NUMBERS,
     **{
         key: NumberSetting(RECOVERY_DEFAULTS[key], *bounds, "W" if key == "margin_w" else "s")

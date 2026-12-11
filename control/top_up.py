@@ -11,13 +11,15 @@ from homeassistant.util import dt as dt_util
 
 from ..models.battery import IDLE_W, Battery, WorkMode
 from ..planning.capacity import CapacityAssessment, Risk, quarter_at
-from ..const import DEFAULT_TOP_UP_POWER_W, MAX_TOP_UP_POWER_W, METER_MAX_AGE, TOP_UP_POWER
+from ..const import (
+    DEFAULT_TOP_UP_POWER_W, DEFAULT_TOP_UP_TARGET_SOC, MAX_TOP_UP_POWER_W,
+    METER_MAX_AGE, TOP_UP_POWER, TOP_UP_TARGET,
+)
 from ..settings import NUMBERS
 from ..telemetry.marstek import TOP_UP_MAX_AGE, MarstekTelemetry, TopUpControls, fresh_state
 from ..models.readings import Reading
 from .executor import MarstekServiceAdapter
 
-TARGET_SOC = 40
 STEP_SOC = 5
 _MARGIN_W = 100
 _DRIVER_ECHO = timedelta(seconds=4)
@@ -64,11 +66,13 @@ class TopUpFrame:
         )
 
 
-def next_battery(batteries: tuple[Battery, ...]) -> tuple[str, float] | None:
+def next_battery(
+    batteries: tuple[Battery, ...], target_soc: int = DEFAULT_TOP_UP_TARGET_SOC
+) -> tuple[str, float] | None:
     """Fill the lowest unit first; never request a step beyond the shared goal."""
-    eligible = (b for b in batteries if b.soc is not None and 0 <= b.soc < TARGET_SOC)
+    eligible = (b for b in batteries if b.soc is not None and 0 <= b.soc < target_soc)
     if (unit := min(eligible, key=lambda b: (b.soc, b.key), default=None)) is not None:
-        return unit.key, min(TARGET_SOC, unit.soc + STEP_SOC)
+        return unit.key, min(target_soc, unit.soc + STEP_SOC)
     return None
 
 
@@ -88,6 +92,7 @@ class OffPeakTopUp:
         changed: Callable[[], None],
         *,
         charge_w: int = DEFAULT_TOP_UP_POWER_W,
+        target_soc: int = DEFAULT_TOP_UP_TARGET_SOC,
     ) -> None:
         self._hass = hass
         self._telemetry = telemetry
@@ -95,6 +100,7 @@ class OffPeakTopUp:
         self._local_tz = local_tz
         self._changed = changed
         self._configured_charge_w = NUMBERS[TOP_UP_POWER].validate(charge_w)
+        self._target_soc = NUMBERS[TOP_UP_TARGET].validate(target_soc)
         self._session_charge_w: int | None = None
         self._bindings: dict[str, TopUpControls] = {}
         self._frame: TopUpFrame | None = None
@@ -118,9 +124,17 @@ class OffPeakTopUp:
         """Keep the active step's power stable through confirmation and release."""
         return self._session_charge_w if self._session_charge_w is not None else self._configured_charge_w
 
-    def configure(self, charge_w: int) -> None:
-        """Apply saved power to the next step without rewriting an active session."""
-        self._configured_charge_w = NUMBERS[TOP_UP_POWER].validate(charge_w)
+    @property
+    def target_soc(self) -> int:
+        return self._target_soc
+
+    def configure(self, charge_w: int, *, target_soc: int | None = None) -> None:
+        """Keep step power stable; a lower target can stop charging immediately."""
+        power = NUMBERS[TOP_UP_POWER].validate(charge_w)
+        target = self._target_soc if target_soc is None else NUMBERS[TOP_UP_TARGET].validate(target_soc)
+        self._configured_charge_w = power
+        self._target_soc = target
+        self._reports.set()  # Wake the charging loop even if no sensor has changed.
 
     @property
     def engaged(self) -> bool:
@@ -228,13 +242,13 @@ class OffPeakTopUp:
         if any(value != "off" for value in overrides.values()):
             self.status = "Waiting for RS485 readings"
             return
-        choice = next_battery(frame.batteries)
+        choice = next_battery(frame.batteries, self.target_soc)
         if (
             choice is None
             and len(frame.batteries) == 3
             and all(b.soc is not None for b in frame.batteries)
         ):
-            self.status = "All batteries at or above 40%"
+            self.status = f"All batteries at or above {self.target_soc}%"
         elif not self._in_window(frame.now):
             self.status = "Waiting for off-peak hours"
         elif not frame.has_headroom(frame.now, charge_w=self.charge_w):
@@ -289,6 +303,8 @@ class OffPeakTopUp:
         ):
             return False
         unit = frame.battery(key) if key else None
+        if unit is not None and unit.soc is not None and unit.soc >= self.target_soc:
+            return False
         charging = max(0, -unit.ac.value) if unit is not None and unit.ac is not None else 0
         return frame.has_headroom(now, charging, charge_w=self.charge_w)
 
@@ -447,7 +463,12 @@ class OffPeakTopUp:
         requested = False
         fault = False
         try:
-            if not self._may_continue():
+            unit = self._frame.battery(key) if self._frame else None
+            if (
+                not self._may_continue()
+                or unit is None or unit.soc is None
+                or unit.soc >= min(goal, self.target_soc)
+            ):
                 return
             if self._value(controls.mode, dt_util.utcnow()) not in {"standby", "charge"}:
                 raise HomeAssistantError("Unsupported force mode before charging")
@@ -497,7 +518,7 @@ class OffPeakTopUp:
                     not self._may_continue(key)
                     or not self._power_confirmed(key, after, charging=True)
                     or unit is None
-                    or unit.soc >= goal
+                    or unit.soc >= min(goal, self.target_soc)
                 ):
                     break
                 self._reports.clear()

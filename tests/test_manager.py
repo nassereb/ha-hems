@@ -190,6 +190,8 @@ class BatteryControlManagerTests(unittest.IsolatedAsyncioTestCase):
         self.manager.start_automatic()
         self.manager.disarm_for_policy_change({'top_up_charge_power_w': 500})
         self.assertTrue(self.manager.discharge_managed)
+        self.manager.disarm_for_policy_change({'top_up_target_soc': 75})
+        self.assertTrue(self.manager.discharge_managed)
 
     def test_preference_update_refreshes_immediately_after_saving(self):
         self.refresh.side_effect = lambda: self.assertFalse(self.entry.options['capacity_protection'])

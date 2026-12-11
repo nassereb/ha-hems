@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
-from ..const import CAPACITY_PROTECTION, TOP_UP_POWER, WINTER_PRESERVATION
+from ..const import CAPACITY_PROTECTION, TOP_UP_POWER, TOP_UP_TARGET, WINTER_PRESERVATION
 from ..models.battery import IDLE_W, Strategy, WorkMode
 from ..planning.battery import WINTER_PROFILE, ReserveSchedule, parse_winter_profile
 from ..settings import SHOW_NOTICES
@@ -96,7 +96,7 @@ class BatteryControlManager:
         if self._native.active and any(
             options.get(key) != self._entry.options.get(key)
             for key in options.keys() | self._entry.options.keys()
-            if key not in {SHOW_NOTICES, TOP_UP_POWER}
+            if key not in {SHOW_NOTICES, TOP_UP_POWER, TOP_UP_TARGET}
         ):
             for key in tuple(self._native.armed):
                 self._native.disarm(key, reason="policy_changed_disarmed")
