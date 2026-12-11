@@ -1,0 +1,12 @@
+{
+  "domain": "hems",
+  "name": "HEMS",
+  "codeowners": [],
+  "config_flow": true,
+  "documentation": "https://www.home-assistant.io/docs/energy/",
+  "integration_type": "service",
+  "iot_class": "local_push",
+  "requirements": [],
+  "single_config_entry": true,
+  "version": "0.7.10"
+}

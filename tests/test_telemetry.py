@@ -1,0 +1,220 @@
+"""Read-boundary and coordinator wiring tests with real telemetry adapters."""
+
+import support  # noqa: F401
+from dataclasses import FrozenInstanceError, asdict
+from datetime import timedelta
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from ha_boundaries import home_assistant_boundaries
+from test_pipelines import NOW, PROOF, assessment
+from hems.const import GRID_POWER, IMPORT_ENERGY, MONTHLY_PEAK, NATIVE_DEMAND, TARIFF_REGISTER
+from hems.control.permissions import NATIVE_PERMITS
+from hems.models.battery import WorkMode
+
+with home_assistant_boundaries():
+    from hems.coordinator import HemsCoordinator
+    from hems.telemetry.collector import HemsTelemetry
+
+
+BINDINGS = {
+    GRID_POWER: 'sensor.custom_grid', IMPORT_ENERGY: 'sensor.custom_import',
+    NATIVE_DEMAND: 'sensor.custom_demand', MONTHLY_PEAK: 'sensor.custom_peak',
+    TARIFF_REGISTER: 'sensor.custom_tariff',
+}
+ROLES = {
+    'battery_soc': 'sensor.custom_soc', 'ac_power': 'sensor.custom_ac',
+    'user_work_mode': 'select.custom_mode',
+    'max_charge_power': 'number.custom_charge',
+    'max_discharge_power': 'number.custom_discharge',
+}
+OPTIONS = {
+    'battery_devices': ['battery'], 'measured_pv': 'sensor.custom_pv',
+    'ev_power': 'sensor.custom_ev_w', 'ev_status': 'sensor.custom_ev_status',
+    'load_sources': {'washer_power': 'sensor.custom_washer'},
+    NATIVE_PERMITS: {'battery': asdict(PROOF)},
+}
+
+
+def state(value, unit=None, *, reported=NOW, **attributes):
+    if unit is not None:
+        attributes['unit_of_measurement'] = unit
+    return SimpleNamespace(state=str(value), attributes=attributes, last_reported=reported)
+
+
+class TelemetryTests(unittest.TestCase):
+    def setUp(self):
+        patches = [
+            patch('hems.telemetry.marstek.roles', return_value=ROLES),
+            patch('hems.telemetry.marstek.dr.async_get', create=True,
+                  return_value=SimpleNamespace(async_get=lambda key: SimpleNamespace(
+                      name_by_user='Battery', name='Battery'))),
+            patch('hems.telemetry.loads.er.async_get', create=True,
+                  return_value=SimpleNamespace(async_get=lambda key: None)),
+            patch('hems.coordinator.dt_util.utcnow', return_value=NOW),
+            patch('hems.coordinator.ZoneInfo', return_value=NOW.tzinfo),
+        ]
+        for item in patches:
+            item.start()
+            self.addCleanup(item.stop)
+        self.states = {
+            'sensor.custom_grid': state('-0.8', 'kW'),
+            'sensor.custom_import': state('123.5', 'kWh'),
+            'sensor.custom_demand': state('2.1', 'kW'),
+            'sensor.custom_peak': state('3.2', 'kW'),
+            'sensor.custom_tariff': state('off_peak'),
+            'sensor.custom_soc': state('65', '%'),
+            'sensor.custom_ac': state('-0.2', 'kW'),
+            'select.custom_mode': state('anti_feed', options=['anti_feed', 'manual']),
+            'number.custom_charge': state('800', 'W', min=0, max=800, step=1),
+            'number.custom_discharge': state('0', 'W', min=0, max=800, step=1),
+            'sensor.custom_pv': state('1.5', 'kW'),
+            'sensor.custom_ev_w': state('0', 'W'),
+            'sensor.custom_ev_status': state('unplugged'),
+            'sensor.custom_washer': state('0.1', 'kW'),
+        }
+        self.get_state = Mock(side_effect=self.states.get)
+        self.hass = SimpleNamespace(
+            states=SimpleNamespace(get=self.get_state), config=SimpleNamespace(time_zone='UTC'),
+            loop=SimpleNamespace(call_soon=Mock(return_value=SimpleNamespace(cancel=Mock()))),
+        )
+        self.telemetry = HemsTelemetry(self.hass, BINDINGS, OPTIONS, NOW.tzinfo)
+
+    def test_collection_normalizes_units_and_keeps_source_report_times(self):
+        reported = NOW - timedelta(seconds=5)
+        self.states['sensor.custom_grid'] = state('-0.8', 'kW', reported=reported)
+        snapshot = self.telemetry.read(NOW)
+        self.assertEqual(snapshot.observed_at, NOW)
+        self.assertEqual(snapshot.meter.power.value, -800)
+        self.assertEqual(snapshot.meter.power.reported_at, reported)
+        self.assertEqual(snapshot.meter.imported_energy.value, 123500)
+        self.assertEqual(snapshot.meter.native_demand.value, 2100)
+        self.assertEqual(snapshot.meter.monthly_peak.value, 3200)
+        self.assertEqual(snapshot.meter.tariff_register.value, 'off_peak')
+        self.assertEqual(snapshot.fleet[0].ac.value, -200)
+        self.assertEqual(snapshot.fleet[0].mode, WorkMode.SELF)
+        self.assertEqual(snapshot.measured_pv.value, 1500)
+        self.assertEqual(snapshot.appliances[1].power.value, 100)
+        with self.assertRaises(FrozenInstanceError):
+            snapshot.observed_at = reported
+
+    def test_invalid_meter_values_stay_missing_instead_of_becoming_zero(self):
+        cases = [None, state('unknown', 'W'), state('unavailable', 'W'),
+                 state('bad', 'W'), state('NaN', 'W'), state('inf', 'W'),
+                 state('20', 'A'), state('20'), state('20', 'W', restored=True)]
+        for raw in cases:
+            with self.subTest(raw=raw):
+                if raw is None:
+                    self.states.pop('sensor.custom_grid', None)
+                else:
+                    self.states['sensor.custom_grid'] = raw
+                snapshot = self.telemetry.read(NOW)
+                self.assertIsNone(snapshot.meter.power)
+                self.assertIsNotNone(snapshot.meter.imported_energy)
+
+    def test_negative_import_counter_is_rejected_but_grid_export_is_valid(self):
+        self.states['sensor.custom_import'] = state('-1', 'Wh')
+        snapshot = self.telemetry.read(NOW)
+        self.assertIsNone(snapshot.meter.imported_energy)
+        self.assertEqual(snapshot.meter.power.value, -800)
+
+    def test_meter_age_boundaries_and_future_timestamps(self):
+        for seconds, accepted in [(20, True), (21, False), (-1, False)]:
+            with self.subTest(seconds=seconds):
+                self.states['sensor.custom_grid'] = state(
+                    '500', 'W', reported=NOW - timedelta(seconds=seconds))
+                self.assertEqual(self.telemetry.read(NOW).meter.power is not None, accepted)
+
+    def test_each_adapter_preserves_its_existing_age_limit(self):
+        later = NOW + timedelta(seconds=26)
+        snapshot = self.telemetry.read(later)
+        self.assertIsNone(snapshot.meter.power)
+        self.assertIsNone(snapshot.fleet[0].soc)
+        self.assertIsNone(snapshot.fleet[0].ac)
+        self.assertIsNotNone(snapshot.measured_pv)
+        self.assertIsNotNone(snapshot.appliances[0].power)
+        snapshot = self.telemetry.read(NOW + timedelta(seconds=76))
+        self.assertIsNone(snapshot.measured_pv)
+        self.assertIsNone(snapshot.appliances[0].power)
+
+    def test_missing_optional_sources_and_unbound_meter_are_supported(self):
+        telemetry = HemsTelemetry(self.hass, {}, {}, NOW.tzinfo)
+        snapshot = telemetry.read(NOW)
+        self.assertIsNone(snapshot.meter.power)
+        self.assertIsNone(snapshot.meter.imported_energy)
+        self.assertIsNone(snapshot.measured_pv)
+        self.assertEqual(snapshot.fleet, ())
+        self.assertEqual(len(snapshot.appliances), 4)
+        self.assertTrue(all(load.power is None for load in snapshot.appliances))
+
+    def test_read_always_collects_current_values_without_mutating_previous_snapshot(self):
+        before = self.telemetry.read(NOW)
+        self.states['sensor.custom_grid'] = state('1000', 'W')
+        self.states['sensor.custom_soc'] = state('70', '%')
+        after = self.telemetry.read(NOW)
+        self.assertEqual(before.meter.power.value, -800)
+        self.assertEqual(before.fleet[0].soc, 65)
+        self.assertEqual(after.meter.power.value, 1000)
+        self.assertEqual(after.fleet[0].soc, 70)
+
+    def test_listener_entities_cover_all_configured_inputs(self):
+        expected = set(BINDINGS.values()) | set(ROLES.values()) | {
+            'sensor.custom_pv', 'sensor.custom_ev_w', 'sensor.custom_ev_status',
+            'sensor.custom_washer',
+        }
+        self.assertEqual(self.telemetry.entity_ids, expected)
+
+    def coordinator(self):
+        entry = SimpleNamespace(data=BINDINGS, options=OPTIONS, entry_id='test')
+        coordinator = HemsCoordinator(self.hass, entry)
+        coordinator._capacity = SimpleNamespace(
+            observe=Mock(return_value=assessment()), configure_target=Mock())
+        return coordinator
+
+    def test_top_up_power_is_saved_applied_and_loaded_without_restoring_authority(self):
+        coordinator = self.coordinator()
+        def save(entry, *, options):
+            entry.options = options
+            return True
+        self.hass.config_entries = SimpleNamespace(async_update_entry=Mock(side_effect=save))
+        coordinator.update_simulation_options({**OPTIONS, 'top_up_charge_power_w': 500})
+        self.assertEqual(coordinator.config_entry.options['top_up_charge_power_w'], 500)
+        self.assertEqual(coordinator.top_up.configured_charge_w, 500)
+        reloaded = HemsCoordinator(self.hass, coordinator.config_entry)
+        self.assertEqual(reloaded.top_up.configured_charge_w, 500)
+        self.assertFalse(reloaded.top_up.enabled)
+
+    def test_refresh_collects_once_and_shares_values_with_simulation_and_live(self):
+        coordinator = self.coordinator()
+        coordinator.native.armed = {'battery': frozenset()}
+        coordinator.native.observe = Mock()
+        with patch.object(coordinator.telemetry, 'read', wraps=coordinator.telemetry.read) as read:
+            with patch.object(coordinator.simulation, 'observe', wraps=coordinator.simulation.observe) as sim:
+                coordinator.refresh_snapshot()
+        read.assert_called_once_with(NOW)
+        self.assertIs(coordinator.data.meter, sim.call_args.kwargs['meter'])
+        self.assertIs(coordinator.data.fleet, sim.call_args.kwargs['fleet'])
+        frame = coordinator.native.observe.call_args.args[0]
+        self.assertIs(frame.grid, coordinator.data.meter.power)
+        self.assertEqual(frame.now, coordinator.data.evaluated_at)
+
+    def test_executor_precheck_reads_new_values_instead_of_published_data(self):
+        coordinator = self.coordinator()
+        coordinator.refresh_snapshot()
+        published = coordinator.data
+        self.states['sensor.custom_grid'] = state('700', 'W')
+        self.states['sensor.custom_soc'] = state('72', '%')
+        self.states['sensor.custom_ev_status'] = state('charging')
+        frame = coordinator._live_frame(NOW)
+        self.assertEqual(frame.grid.value, 700)
+        self.assertEqual(frame.batteries[0].soc, 72)
+        self.assertEqual(frame.ev.value, 'active')
+        self.assertIs(coordinator.data, published)
+        self.assertEqual(published.meter.power.value, -800)
+        self.states.pop('sensor.custom_import')
+        self.assertEqual(coordinator._live_frame(NOW).capacity_risk.value, 'stale')
+
+
+if __name__ == '__main__':
+    unittest.main()

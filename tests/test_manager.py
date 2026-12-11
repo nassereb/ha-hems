@@ -1,0 +1,242 @@
+"""Operator control tests using the real manager, live pipeline, and native executor."""
+
+import support  # noqa: F401
+from dataclasses import asdict, replace
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from ha_boundaries import home_assistant_boundaries
+from test_pipelines import NOW, UNIT, PROOF
+from hems.models.battery import BatteryPlan, FleetSnapshot, NativeRange, Setting, Strategy, Target, WorkMode
+from hems.models.readings import Reading
+from hems.control.live import LiveControlPipeline
+from hems.control.permissions import Control, NATIVE_PERMITS, Permission
+from hems.planning.battery import DEFAULT_WINTER
+
+with home_assistant_boundaries():
+    from homeassistant.core import Context
+    from homeassistant.exceptions import HomeAssistantError
+    from hems.control.executor import NativeExecutor
+    from hems.control.manager import BatteryControlManager
+
+
+class BatteryControlManagerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.clock = patch('hems.control.manager.dt_util.utcnow', return_value=NOW)
+        self.clock.start()
+        self.addCleanup(self.clock.stop)
+        self.entry = SimpleNamespace(options={})
+        self.permissions = {'battery': PROOF}
+        self.fleet = (UNIT,)
+        self.state = SimpleNamespace(fleet=self.fleet)
+        self.frame = FleetSnapshot(now=NOW, batteries=self.fleet, grid=Reading(1000, NOW))
+        self.telemetry = SimpleNamespace(batteries=Mock(side_effect=lambda now: self.fleet))
+        self.top_up = SimpleNamespace(disable=Mock())
+        self.refresh = Mock()
+        self.update = Mock(side_effect=lambda entry, *, options: setattr(entry, 'options', options))
+        self.hass = SimpleNamespace(is_stopping=False,
+                                    config_entries=SimpleNamespace(async_update_entry=self.update))
+        self.adapter = Mock()
+        self.adapter.target.side_effect = lambda proposal: 'number.' + proposal.battery
+        self.adapter.read.return_value = Reading(0, NOW)
+        self.native = NativeExecutor(self.hass, 'test', self.adapter, lambda now: self.frame,
+                                     lambda frame: None, Mock())
+        self.live = LiveControlPipeline(local_tz=NOW.tzinfo, reserve_schedule=DEFAULT_WINTER,
+                                        options=lambda: self.entry.options,
+                                        permissions=self.permissions)
+        self.manager = BatteryControlManager(
+            self.hass, self.entry, telemetry=self.telemetry, native=self.native,
+            live=self.live, top_up=self.top_up, permissions=self.permissions,
+            refresh=self.refresh, state=lambda: self.state,
+        )
+
+    def add_unit(self, key, proof=PROOF):
+        self.permissions[key] = proof
+        self.fleet += (replace(UNIT, key=key),)
+        self.frame = replace(self.frame, batteries=self.fleet)
+        self.state.fleet = self.fleet
+
+    def test_construction_never_restores_authority(self):
+        self.assertFalse(self.manager.discharge_managed)
+        self.assertEqual(self.manager.armed, {})
+        self.assertEqual(self.manager.battery_control_status,
+                         'Monitoring only \u00b7 automatic management is off')
+        self.adapter.write.assert_not_called()
+        self.refresh.assert_not_called()
+
+    async def test_restart_with_uncertain_command_requires_reconciliation(self):
+        self.native._store.value = {'battery': 'battery', 'setting': Setting.DISCHARGE_W}
+        await self.native.async_load()
+        self.assertEqual(self.manager.armed, {})
+        self.assertEqual(self.manager.battery_control_status,
+                         'Check battery settings before restarting HEMS')
+        with self.assertRaisesRegex(HomeAssistantError, 'uncertain native command'):
+            self.manager.start_automatic()
+        self.adapter.write.assert_not_called()
+
+    def test_automatic_management_arms_only_approved_scopes_and_is_idempotent(self):
+        self.manager.start_automatic()
+        self.assertEqual(self.manager.armed['battery'], {Control.DISCHARGE, Control.CAPACITY})
+        self.assertTrue(self.manager.discharge_managed)
+        self.manager.start_automatic()
+        self.assertEqual(self.manager.armed['battery'], {Control.DISCHARGE, Control.CAPACITY})
+        self.adapter.write.assert_not_called()
+
+    def test_missing_approval_and_unavailable_readbacks_block_start(self):
+        self.permissions['battery'] = Permission()
+        with self.assertRaisesRegex(HomeAssistantError, 'No battery is approved'):
+            self.manager.start_automatic()
+        self.permissions['battery'] = PROOF
+        self.frame = replace(self.frame, batteries=(replace(UNIT, soc=None),))
+        with self.assertRaisesRegex(HomeAssistantError, 'Fresh native'):
+            self.manager.start_automatic()
+        self.assertFalse(self.manager.discharge_managed)
+        self.adapter.write.assert_not_called()
+
+    def test_automatic_start_never_takes_over_manual_or_trade_mode(self):
+        for mode in (WorkMode.MANUAL, WorkMode.TRADE):
+            with self.subTest(mode=mode):
+                self.frame = replace(self.frame, batteries=(replace(UNIT, mode=mode),))
+                with self.assertRaisesRegex(HomeAssistantError, 'Self Consumption'):
+                    self.manager.start_automatic()
+                self.assertEqual(self.manager.armed, {})
+        self.adapter.write.assert_not_called()
+
+    def test_failure_on_one_unit_does_not_disarm_another_ready_unit(self):
+        self.add_unit('other')
+        self.frame = replace(self.frame, batteries=(UNIT, replace(UNIT, key='other', mode=WorkMode.MANUAL)))
+        self.manager.start_automatic()
+        self.assertEqual(set(self.manager.armed), {'battery'})
+
+    def test_unverified_concurrent_authority_is_rejected(self):
+        self.add_unit('other', replace(PROOF, owner_ordinary_cap=False, electrical=True,
+                                      safe_stop_and_loss=True, floor_pct=10,
+                                      self_discharge=True, zero_discharge=True))
+        self.manager.arm_native('battery', Control.DISCHARGE)
+        with self.assertRaisesRegex(HomeAssistantError, 'verified shared P1'):
+            self.manager.arm_native('other', Control.DISCHARGE)
+        self.assertEqual(set(self.manager.armed), {'battery'})
+
+    def test_owner_cap_rotation_and_verified_shared_p1_are_allowed(self):
+        self.add_unit('other')
+        self.manager.start_automatic()
+        self.assertEqual(set(self.manager.armed), {'battery', 'other'})
+        self.manager.stop_automatic()
+        shared = replace(PROOF, owner_ordinary_cap=False, electrical=True,
+                         safe_stop_and_loss=True, floor_pct=10, self_discharge=True,
+                         zero_discharge=True, shared_p1=True, capacity_verified=True)
+        self.permissions.update(battery=shared, other=shared)
+        self.manager.start_automatic()
+        self.assertEqual(set(self.manager.armed), {'battery', 'other'})
+
+    def test_reserve_permission_requires_cutoff_covering_schedule(self):
+        self.permissions['battery'] = replace(
+            PROOF, owner_ordinary_cap=False, electrical=True, safe_stop_and_loss=True,
+            floor_pct=10, native_discharge_soc=True,
+        )
+        self.fleet = (replace(UNIT, discharge_cutoff=10,
+                              capabilities=replace(UNIT.capabilities,
+                                                   discharge_soc=NativeRange(10, 30, 1))),)
+        self.frame = replace(self.frame, batteries=self.fleet)
+        with self.assertRaisesRegex(HomeAssistantError, 'cutoff cannot cover'):
+            self.manager.arm_native('battery', Control.RESERVE)
+        self.telemetry.batteries.assert_called_with(NOW)
+        self.fleet = (replace(self.fleet[0], capabilities=replace(
+            self.fleet[0].capabilities, discharge_soc=NativeRange(10, 80, 1))),)
+        self.frame = replace(self.frame, batteries=self.fleet)
+        self.manager.arm_native('battery', Control.RESERVE)
+        self.assertEqual(self.manager.armed['battery'], {Control.RESERVE})
+        self.assertFalse(self.manager.discharge_managed)
+
+    def test_external_setting_change_disarms_and_reports_manual_override(self):
+        self.manager.start_automatic()
+        change = SimpleNamespace(battery='battery', setting=Setting.DISCHARGE_W, current=500)
+        self.assertFalse(self.native.observed_change(change, Context(user_id='operator')))
+        self.assertFalse(self.manager.discharge_managed)
+        self.assertEqual(self.manager.unit_status('battery'), 'Manual override \u00b7 HEMS paused')
+        self.assertEqual(self.manager.battery_control_status, 'Paused after a battery setting changed')
+
+    def test_stop_hems_disarms_all_scopes_and_releases_top_up(self):
+        self.add_unit('other')
+        self.manager.start_automatic()
+        self.manager.stop_automatic()
+        self.assertEqual(self.manager.armed, {})
+        self.assertEqual(dict(self.manager.status), {'battery': 'user_stopped', 'other': 'user_stopped'})
+        self.top_up.disable.assert_called_once_with()
+        self.adapter.write.assert_not_called()
+
+    def test_automatic_switch_off_leaves_separate_top_up_enabled(self):
+        self.manager.start_automatic()
+        self.manager.stop_automatic(include_top_up=False)
+        self.assertEqual(self.manager.armed, {})
+        self.top_up.disable.assert_not_called()
+
+    def test_scope_switch_disarms_only_that_scope(self):
+        self.manager.start_automatic()
+        self.manager.disarm('battery', Control.CAPACITY)
+        self.assertEqual(self.manager.armed['battery'], {Control.DISCHARGE})
+        self.assertFalse(self.manager.capacity_control_enabled)
+
+    def test_policy_change_disarms_but_notice_preference_does_not(self):
+        self.manager.start_automatic()
+        self.manager.disarm_for_policy_change({'show_simulation_notices': False})
+        self.assertTrue(self.manager.discharge_managed)
+        self.manager.disarm_for_policy_change({'capacity_target_w': 3000})
+        self.assertFalse(self.manager.discharge_managed)
+        self.assertEqual(self.manager.status['battery'], 'policy_changed_disarmed')
+
+    def test_top_up_power_change_does_not_disarm_discharge_management(self):
+        self.manager.start_automatic()
+        self.manager.disarm_for_policy_change({'top_up_charge_power_w': 500})
+        self.assertTrue(self.manager.discharge_managed)
+
+    def test_preference_update_refreshes_immediately_after_saving(self):
+        self.refresh.side_effect = lambda: self.assertFalse(self.entry.options['capacity_protection'])
+        self.manager.set_discharge_preference('capacity_protection', False)
+        self.update.assert_called_once()
+        self.refresh.assert_called_once_with()
+        self.assertEqual(self.manager.capacity_status, 'Off \u00b7 quarter-hour monitoring continues')
+
+    def test_owner_discharge_prevents_disabling_winter_reserve(self):
+        self.manager.start_automatic()
+        with self.assertRaisesRegex(HomeAssistantError, 'requires the winter reserve'):
+            self.manager.set_discharge_preference('winter_preservation', False)
+        with self.assertRaisesRegex(ValueError, 'Unknown battery preference'):
+            self.manager.set_discharge_preference('unknown', True)
+        self.update.assert_not_called()
+        self.refresh.assert_not_called()
+
+    def test_permission_loading_rejects_bad_record_and_preserves_good_units(self):
+        options = {NATIVE_PERMITS: {'battery': asdict(PROOF), 'broken': {'unit_discharge_w': -1}}}
+        with self.assertLogs('hems.control.manager', level='WARNING'):
+            permissions = self.manager.load_permissions(('battery', 'broken'), options)
+        self.assertEqual(permissions, {'battery': PROOF})
+
+    async def test_acknowledgement_clears_uncertainty_without_rearming_or_writing(self):
+        self.native._journal = {'battery': 'battery', 'setting': Setting.DISCHARGE_W}
+        await self.manager.async_acknowledge('battery')
+        self.assertEqual(self.manager.status['battery'], 'reconciled_disarmed')
+        self.assertEqual(self.manager.armed, {})
+        self.assertIsNone(self.native._journal)
+        self.adapter.write.assert_not_called()
+
+    def test_live_status_distinguishes_planned_confirmed_and_measured_peak_support(self):
+        self.manager.start_automatic()
+        self.live.plan = BatteryPlan(Strategy.CAPACITY, targets=(Target('battery', 10, discharge_w=500),))
+        self.assertEqual(self.manager.battery_control_status,
+                         'Peak protection \u00b7 no battery support confirmed')
+        self.native.owned_capacity.add('battery')
+        self.state.fleet = (replace(UNIT, max_discharge_w=500),)
+        self.assertEqual(self.manager.battery_control_status,
+                         'Peak support cap confirmed \u00b7 no discharge measured')
+        self.state.fleet = (replace(self.state.fleet[0], ac=Reading(400, NOW)),)
+        self.assertEqual(self.manager.battery_control_status,
+                         'Batteries are helping limit quarter-hour import')
+        self.assertEqual(self.manager.live_battery_strategy, Strategy.CAPACITY)
+        self.manager.stop_automatic()
+        self.assertIsNone(self.manager.live_battery_strategy)
+
+
+if __name__ == '__main__':
+    unittest.main()

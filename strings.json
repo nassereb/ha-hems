@@ -1,0 +1,281 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect your home",
+        "description": "Confirm your HomeWizard P1 meter and Marstek batteries. If something wasn't found, select it below. You can start with just the meter. Setup starts monitoring; it never changes battery settings.",
+        "data": {
+          "grid_power": "Grid power",
+          "import_energy": "Total electricity imported",
+          "native_demand": "Meter's 15-minute demand (optional)",
+          "monthly_peak": "Meter's monthly peak (optional)",
+          "tariff_register": "Meter tariff (optional)",
+          "battery_devices": "Marstek batteries"
+        }
+      },
+      "reconfigure": {
+        "title": "Change site meter sensors",
+        "description": "Select readings from the same home meter. Changing the meter stops automatic management and clears the old battery approvals.",
+        "data": {
+          "grid_power": "Signed grid power (positive import)",
+          "import_energy": "Cumulative imported energy",
+          "native_demand": "Native quarter demand",
+          "monthly_peak": "Monthly demand peak",
+          "tariff_register": "Meter tariff register (informational)"
+        }
+      }
+    },
+    "error": {
+      "entity_missing": "Select an existing sensor.",
+      "invalid_entity": "Select an external sensor, not a HEMS output.",
+      "invalid_unit": "Select a sensor with the correct power or energy unit.",
+      "duplicate_entity": "Use a different sensor for each measurement.",
+      "different_meter": "Use readings from the same HomeWizard meter.",
+      "invalid_fleet": "Select all three Marstek batteries or leave the list empty to monitor the meter only."
+    },
+    "abort": {
+      "already_configured": "HEMS is already configured for this installation.",
+      "already_in_progress": "Another HEMS setup is already in progress.",
+      "reconfigure_successful": "HEMS meter sensors were updated."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Home energy settings",
+        "description": "Confirm the batteries and the quarter-hour target. Open Advanced only to change installer approvals. Battery numbers follow the saved order shown on Batteries. Saving never starts automatic management.",
+        "data": {
+          "capacity_target_w": "Quarter-hour import target (W)",
+          "battery_devices": "Marstek batteries (all three)",
+          "ev_power": "Ohme charging power",
+          "ev_status": "Ohme charging status",
+          "measured_pv": "Measured solar production power"
+        },
+        "sections": {
+          "native_battery_1": {
+            "name": "Advanced · battery 1 safety approval",
+            "description": "Confirm only verified facts for this battery and firmware. A zero value means not approved.",
+            "data": {
+              "owner_ordinary_cap": "Owner-approved discharge only (the last cap may remain during outages)",
+              "owner_capacity": "Owner-approved peak assistance above the 20% HEMS reserve",
+              "owner_parallel_cap": "Owner-approved parallel discharge with cap and power checks",
+              "unit_discharge_w": "Approved battery discharge limit",
+              "site_discharge_w": "Approved combined discharge limit",
+              "unit_charge_w": "Approved battery solar charge limit",
+              "site_charge_w": "Approved combined solar charge limit",
+              "floor_pct": "Manufacturer-protected minimum battery level",
+              "electrical": "Installer approved the battery and site limits",
+              "safe_stop_and_loss": "Independent local stop and safe communication-loss behavior verified",
+              "single_writer": "No competing automatic controller",
+              "decoded_readback": "Applied setting verified after the temporary app echo",
+              "self_discharge": "Native meter and discharge limit verified in Self Consumption",
+              "zero_discharge": "0 W stops discharge under load",
+              "self_solar": "Native solar-only charging verified",
+              "zero_charge": "0 W stops charging",
+              "safe_return": "Idle return to Self Consumption verified with both caps at zero",
+              "native_discharge_soc": "Device-enforced discharge cutoff verified",
+              "native_charge_soc": "Device-enforced charge cutoff verified",
+              "capacity_verified": "Quarter-hour discharge assistance verified",
+              "shared_p1": "Safe coordination with the other batteries verified"
+            }
+          },
+          "native_battery_2": {
+            "name": "Advanced · battery 2 safety approval",
+            "description": "Confirm only verified facts for this battery and firmware. A zero value means not approved.",
+            "data": {
+              "owner_ordinary_cap": "Owner-approved discharge only (the last cap may remain during outages)",
+              "owner_capacity": "Owner-approved peak assistance above the 20% HEMS reserve",
+              "owner_parallel_cap": "Owner-approved parallel discharge with cap and power checks",
+              "unit_discharge_w": "Approved battery discharge limit",
+              "site_discharge_w": "Approved combined discharge limit",
+              "unit_charge_w": "Approved battery solar charge limit",
+              "site_charge_w": "Approved combined solar charge limit",
+              "floor_pct": "Manufacturer-protected minimum battery level",
+              "electrical": "Installer approved the battery and site limits",
+              "safe_stop_and_loss": "Independent local stop and safe communication-loss behavior verified",
+              "single_writer": "No competing automatic controller",
+              "decoded_readback": "Applied setting verified after the temporary app echo",
+              "self_discharge": "Native meter and discharge limit verified in Self Consumption",
+              "zero_discharge": "0 W stops discharge under load",
+              "self_solar": "Native solar-only charging verified",
+              "zero_charge": "0 W stops charging",
+              "safe_return": "Idle return to Self Consumption verified with both caps at zero",
+              "native_discharge_soc": "Device-enforced discharge cutoff verified",
+              "native_charge_soc": "Device-enforced charge cutoff verified",
+              "capacity_verified": "Quarter-hour discharge assistance verified",
+              "shared_p1": "Safe coordination with the other batteries verified"
+            }
+          },
+          "native_battery_3": {
+            "name": "Advanced · battery 3 safety approval",
+            "description": "Confirm only verified facts for this battery and firmware. A zero value means not approved.",
+            "data": {
+              "owner_ordinary_cap": "Owner-approved discharge only (the last cap may remain during outages)",
+              "owner_capacity": "Owner-approved peak assistance above the 20% HEMS reserve",
+              "owner_parallel_cap": "Owner-approved parallel discharge with cap and power checks",
+              "unit_discharge_w": "Approved battery discharge limit",
+              "site_discharge_w": "Approved combined discharge limit",
+              "unit_charge_w": "Approved battery solar charge limit",
+              "site_charge_w": "Approved combined solar charge limit",
+              "floor_pct": "Manufacturer-protected minimum battery level",
+              "electrical": "Installer approved the battery and site limits",
+              "safe_stop_and_loss": "Independent local stop and safe communication-loss behavior verified",
+              "single_writer": "No competing automatic controller",
+              "decoded_readback": "Applied setting verified after the temporary app echo",
+              "self_discharge": "Native meter and discharge limit verified in Self Consumption",
+              "zero_discharge": "0 W stops discharge under load",
+              "self_solar": "Native solar-only charging verified",
+              "zero_charge": "0 W stops charging",
+              "safe_return": "Idle return to Self Consumption verified with both caps at zero",
+              "native_discharge_soc": "Device-enforced discharge cutoff verified",
+              "native_charge_soc": "Device-enforced charge cutoff verified",
+              "capacity_verified": "Quarter-hour discharge assistance verified",
+              "shared_p1": "Safe coordination with the other batteries verified"
+            }
+          },
+          "winter_profile": {
+            "name": "Winter discharge reserves",
+            "description": "Use five local start times in order. The last period continues until the first starts. These are discharge reserves, not charge targets.",
+            "data": {
+              "start_1": "Period 1 starts", "reserve_1": "Period 1 reserve",
+              "start_2": "Period 2 starts", "reserve_2": "Period 2 reserve",
+              "start_3": "Period 3 starts", "reserve_3": "Period 3 reserve",
+              "start_4": "Period 4 starts", "reserve_4": "Period 4 reserve",
+              "start_5": "Period 5 starts", "reserve_5": "Period 5 reserve"
+            }
+          },
+          "load_sources": {
+            "name": "Appliance observations",
+            "description": "Power sensors are monitor-only. Home Connect operation state does not enable washer control.",
+            "data": {
+              "washer_status": "Home Connect washer operation state",
+              "washer_power": "Washer power",
+              "dishwasher_power": "Dishwasher power",
+              "dryer_power": "Dryer power"
+            }
+          },
+          "load_recovery": {
+            "name": "Load recovery",
+            "description": "Use a margin and sustained headroom before proposing restoration of a verified HEMS-owned pause.",
+            "data": {
+              "margin_w": "Recovery margin (W)",
+              "hold_seconds": "Recovery stability time (seconds)",
+              "minimum_pause_seconds": "Minimum pause (seconds)",
+              "warn_after_seconds": "Warn about long pauses after (seconds)"
+            }
+          }
+        }
+      }
+    },
+    "error": {
+      "invalid_target": "Enter a target between 100 and 50,000 W.",
+      "invalid_native_commissioning": "Use whole-number verified limits and do not exceed the site allowance.",
+      "save_bindings_before_commissioning": "Save the changed fleet without commissioning checks first, then reopen options and commission the new bindings.",
+      "invalid_fleet": "Select all three distinct Marstek Modbus devices with their required telemetry and native limits, or clear the selection.",
+      "invalid_source": "Select a compatible source for this measurement, not a forecast or duplicate.",
+      "invalid_reserves": "Use five different local times in order and whole-number reserves from 10% to 100%.",
+      "invalid_recovery": "Use values within the displayed bounds and a warning time no shorter than the minimum pause."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "battery_management": { "name": "Battery management" },
+      "mode": {
+        "name": "Operating mode",
+        "state": { "simulation": "Simulation", "native_supervision": "Native supervision" }
+      },
+      "meter_status": {
+        "name": "Meter status",
+        "state": { "ready": "Ready", "degraded": "Degraded" }
+      },
+      "grid_import": { "name": "Grid import power" },
+      "grid_export": { "name": "Grid export power" },
+      "measured_solar": { "name": "Measured solar power" },
+      "fleet_charge": { "name": "Battery charging power" },
+      "fleet_discharge": { "name": "Battery discharging power" },
+      "fleet_soc": { "name": "Combined battery SOC" },
+      "ev_power": { "name": "EV charging power" },
+      "live_readiness": { "name": "Live readiness" },
+      "last_success": { "name": "Last successful evaluation" },
+      "simulation_sample": { "name": "Simulation sample" },
+      "verified_discharge": { "name": "Verified discharge capacity" },
+      "battery_strategy": {
+        "name": "Battery strategy (simulation)",
+        "state": {
+          "not_configured": "Batteries not configured",
+          "degraded": "Insufficient or conflicting measurements",
+          "preserve": "Preserve charge",
+          "self_consumption": "Native self consumption",
+          "solar": "Solar capture",
+          "grid_charge": "Bounded off-peak charging",
+          "grid_blocked": "Off-peak charging blocked",
+          "ev_priority": "EV priority",
+          "capacity": "Capacity protection",
+          "wait_ev": "Capacity protection: check EV first"
+        }
+      },
+      "underlying_net_demand": { "name": "Net demand before battery compensation" },
+      "load_coordination": { "name": "Load coordination (simulation)" },
+      "grid_power": { "name": "Grid power" },
+      "import_energy": { "name": "Meter import total" },
+      "tariff_register": { "name": "Meter tariff register" },
+      "capacity_status": {
+        "name": "Capacity risk",
+        "state": {
+          "waiting": "Waiting for a quarter baseline or stable data",
+          "stale": "Meter data missing or stale",
+          "meter_conflict": "Meter readings disagree",
+          "within_target": "Within target",
+          "at_risk": "At risk",
+          "unavoidable": "Target already exceeded"
+        }
+      },
+      "quarter_energy_source": {
+        "name": "Quarter energy source",
+        "state": { "import_counter": "Import counter", "native_demand": "Native demand" }
+      },
+      "capacity_target": { "name": "Capacity target" },
+      "elapsed_average": { "name": "Elapsed quarter average estimate" },
+      "quarter_demand_so_far": { "name": "Quarter demand so far estimate" },
+      "predicted_quarter_average": { "name": "Predicted final quarter average" },
+      "monthly_peak": { "name": "Meter monthly peak" },
+      "required_reduction": { "name": "Estimated required power reduction" },
+      "remaining_allowed_average": { "name": "Remaining allowed average import" },
+      "quarter_import_low": { "name": "Quarter import lower estimate" },
+      "quarter_import_high": { "name": "Quarter import upper estimate" },
+      "quarter_budget": { "name": "Quarter energy budget" },
+      "remaining_budget": { "name": "Remaining quarter energy estimate" },
+      "remaining_quarter": { "name": "Remaining quarter time" },
+      "elapsed_quarter": { "name": "Elapsed quarter time" }
+    },
+    "number": {
+      "capacity_target_w": { "name": "Quarter-hour import target" },
+      "top_up_charge_power_w": { "name": "Off-peak top-up charging power" },
+      "operational_import_w": { "name": "Operational grid import target" },
+      "discharge_threshold_w": { "name": "Discharge activation threshold" },
+      "discharge_hysteresis_w": { "name": "Discharge hysteresis" },
+      "grid_soc_target": { "name": "Grid charging SOC target" },
+      "solar_soc_target": { "name": "Solar charging SOC target" },
+      "emergency_soc_reserve": { "name": "Capacity protection minimum charge" },
+      "margin_w": { "name": "Recovery margin" },
+      "hold_seconds": { "name": "Stable recovery duration" },
+      "minimum_pause_seconds": { "name": "Minimum pause duration" },
+      "warn_after_seconds": { "name": "Maximum pause warning duration" },
+      "battery_1_charge_w": { "name": "Battery 1 charge cap" },
+      "battery_1_discharge_w": { "name": "Battery 1 discharge cap" },
+      "battery_2_charge_w": { "name": "Battery 2 charge cap" },
+      "battery_2_discharge_w": { "name": "Battery 2 discharge cap" },
+      "battery_3_charge_w": { "name": "Battery 3 charge cap" },
+      "battery_3_discharge_w": { "name": "Battery 3 discharge cap" }
+    },
+    "switch": {
+      "show_simulation_notices": { "name": "Show simulation notices" },
+      "automatic_management": { "name": "Automatic management" },
+      "capacity_protection": { "name": "Capacity protection" },
+      "winter_preservation": { "name": "Winter energy preservation" }
+    },
+    "button": {
+      "stop_hems": { "name": "Stop HEMS" }
+    }
+  }
+}

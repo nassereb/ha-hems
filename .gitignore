@@ -1,0 +1,22 @@
+# Generated Python files and local tooling
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local secrets and Home Assistant runtime storage
+.env
+.env.*
+!.env.example
+secrets.yaml
+secrets.yml
+.storage/
+*.pem
+*.key
+*.p12
+*.pfx
