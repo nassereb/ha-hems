@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from .models.battery import Battery, Strategy
+from .models.appliances import Load
 from .planning.capacity import Risk
 from .const import MODE
 from .models.readings import Reading
@@ -22,8 +23,6 @@ COMMISSIONING = {
     "Solar above 80%": "Native solar-only behavior and safe cutoff transitions",
     "BasicFix tariff": "Confirm contract periods; the meter register alone is not authorization",
     "Off-peak expiry": "Native one-shot expiry, 80% SOC stop and verified cancellation without HA",
-    "EV no-start interlock": "Verified no-start window, not a cloud status or target time",
-    "Ohme ownership": "No authoritative session-bound pause proof for automatic resumption",
     "Bosch wash control": "Pause/resume and remote control not commissioned; monitor-only",
     "Automation ownership": "Reconcile existing manual and legacy writers before any live control",
 }
@@ -36,9 +35,7 @@ _REASONS = {
     Strategy.SOLAR: "Measured PV and battery-compensated export indicate a solar surplus.",
     Strategy.GRID_CHARGE: "A modeled off-peak window and headroom meet policy.",
     Strategy.GRID_BLOCKED: "The optional grid charge did not clear its interlocks.",
-    Strategy.EV_PRIORITY: "An active, reserved, or unknown EV session inhibits grid charging.",
     Strategy.CAPACITY: "Quarter-hour capacity risk takes priority over ordinary reserve behavior.",
-    Strategy.WAIT_EV: "At capacity risk, reassess EV relief before increasing native discharge.",
 }
 
 
@@ -105,11 +102,8 @@ def summary(coordinator: HemsCoordinator) -> dict:
             if state.meter_ready
             else "Incomplete or stale",
             "Marstek Modbus": f"{ready_batteries}/{len(state.fleet)} reporting",
-            "Ohme": "Status and power available"
-            if state.appliances[0].operation and state.appliances[0].power
-            else "Incomplete, stale or not bound",
             "Home Connect": "Washer state available"
-            if state.appliances[1].operation
+            if any(a.load is Load.WASHER and a.operation for a in state.appliances)
             else "State unavailable or not bound",
         },
         "approved_discharge_w": state.live.authorized_discharge_w,
@@ -123,7 +117,9 @@ def resume_blockers(state: HemsState) -> list[str]:
         blockers.append("No proven HEMS-owned pause.")
     if state.capacity.risk is not Risk.WITHIN_TARGET or state.simulation.batteries.net_demand_w is None:
         blockers.append("Fresh capacity headroom is not established.")
-    for appliance in state.appliances[:2]:
+    for appliance in state.appliances:
+        if appliance.load is not Load.WASHER:
+            continue
         if not appliance.can_resume:
             blockers.append(
                 f"{appliance.load.value.upper()}: automatic resumption is not commissioned."

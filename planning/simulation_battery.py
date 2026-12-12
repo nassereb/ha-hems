@@ -1,8 +1,8 @@
-"""Hypothetical battery policy, including EV-first intervention and modeled proposals."""
+"""Hypothetical battery policy and modeled proposals."""
 
 from ..control.safety import stage
 from ..models.battery import (
-    FLEET_LIMIT_W, UNIT_LIMIT_W, Battery, EvState, FleetSnapshot, Proposal, Target,
+    FLEET_LIMIT_W, UNIT_LIMIT_W, Battery, FleetSnapshot, Proposal, Target,
 )
 from .battery import _BatteryPlanner
 
@@ -12,14 +12,6 @@ class SimulationBatteryPlanner(_BatteryPlanner):
 
     unit_charge_limit_w = UNIT_LIMIT_W
     fleet_charge_limit_w = FLEET_LIMIT_W
-
-    def _peak_correction(self, s: FleetSnapshot) -> float | None:
-        return None
-
-    def _wait_for_ev(self, s: FleetSnapshot, correction: float | None) -> bool:
-        return s.ev is EvState.UNKNOWN or (
-            s.ev is EvState.ACTIVE and not s.ev_intervention_exhausted
-        )
 
     def _proposals(
         self, s: FleetSnapshot, targets: tuple[Target, ...], *,

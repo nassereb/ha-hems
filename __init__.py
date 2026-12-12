@@ -6,6 +6,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryError
 
 from .coordinator import HemsCoordinator
+from .telemetry.cleanup import remove_retired_sources
 
 type HemsConfigEntry = ConfigEntry[HemsCoordinator]
 
@@ -14,6 +15,7 @@ PLATFORMS = (Platform.SENSOR, Platform.NUMBER, Platform.SWITCH, Platform.BUTTON)
 
 async def async_setup_entry(hass: HomeAssistant, entry: HemsConfigEntry) -> None:
     """Set up observations; no native controls are restored."""
+    remove_retired_sources(hass, entry)
     coordinator = HemsCoordinator(hass, entry)
     entry.runtime_data = coordinator
     await coordinator.async_load_ownership()

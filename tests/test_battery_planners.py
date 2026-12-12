@@ -6,7 +6,7 @@ from datetime import timedelta
 import unittest
 
 from test_pipelines import NOW, UNIT, FRAME
-from hems.models.battery import EvState, NativeRange, SiteLimits, Strategy
+from hems.models.battery import GridMethod, NativeRange, Proposal, Setting, SiteLimits, Strategy
 from hems.models.readings import Reading
 from hems.planning.capacity import Risk
 from hems.planning.simulation_battery import SimulationBatteryPlanner
@@ -28,24 +28,15 @@ class BatteryPlannerTests(unittest.TestCase):
     def planner(self, kind, **kwargs):
         return kind(local_tz=NOW.tzinfo, site=SITE, **kwargs)
 
-    def test_only_live_uses_ev_correction_after_peak_has_returned_within_target(self):
-        frame = replace(FRAME, capacity_risk=Risk.WITHIN_TARGET, ev_peak_correction_w=0)
-        self.assertEqual(self.planner(SimulationBatteryPlanner).observe(frame).strategy,
-                         Strategy.EV_PRIORITY)
-        self.assertEqual(self.planner(LiveBatteryPlanner).observe(frame).strategy,
-                         Strategy.CAPACITY)
-
-    def test_unknown_ev_blocks_peak_support_in_both_planners(self):
-        frame = replace(FRAME, ev=EvState.UNKNOWN, ev_peak_correction_w=500)
+    def test_both_planners_support_peak_without_appliance_status(self):
         for kind in PLANNERS:
             with self.subTest(planner=kind.__name__):
-                plan = self.planner(kind).observe(frame)
-                self.assertEqual(plan.strategy, Strategy.WAIT_EV)
-                self.assertIn('ev_intervention_first', plan.blocked)
-                self.assertFalse(any(t.discharge_w for t in plan.targets))
+                plan = self.planner(kind).observe(FRAME)
+                self.assertEqual(plan.strategy, Strategy.CAPACITY)
+                self.assertEqual(plan.targets[0].discharge_w, 500)
 
-    def test_exhausted_ev_intervention_allows_unavoidable_peak_support(self):
-        frame = replace(FRAME, capacity_risk=Risk.UNAVOIDABLE, ev_intervention_exhausted=True)
+    def test_unavoidable_peak_uses_available_battery_support(self):
+        frame = replace(FRAME, capacity_risk=Risk.UNAVOIDABLE)
         for kind in PLANNERS:
             with self.subTest(planner=kind.__name__):
                 plan = self.planner(kind).observe(frame)
@@ -56,7 +47,7 @@ class BatteryPlannerTests(unittest.TestCase):
         unit = replace(UNIT, soc=20, capabilities=replace(
             UNIT.capabilities, charge_w=NativeRange(0, 2500, 1)))
         frame = replace(FRAME, batteries=(unit,), grid=Reading(-2200, NOW),
-                        ev=EvState.IDLE, solar_w=3000, capacity_risk=Risk.WITHIN_TARGET)
+                        solar_w=3000, capacity_risk=Risk.WITHIN_TARGET)
         policy = BatteryPolicy(unit_caps={'battery': UnitCaps(charge_w=2500)})
         simulation = self.planner(SimulationBatteryPlanner, policy=policy).observe(frame)
         live = self.planner(LiveBatteryPlanner, policy=policy).observe(frame)
@@ -70,7 +61,7 @@ class BatteryPlannerTests(unittest.TestCase):
         unit = replace(UNIT, soc=20, ac=Reading(-1000, NOW), capabilities=replace(
             UNIT.capabilities, charge_w=NativeRange(0, 2500, 1)))
         frame = replace(FRAME, batteries=(unit,), grid=Reading(-1500, NOW),
-                        ev=EvState.IDLE, solar_w=3000, capacity_risk=Risk.WITHIN_TARGET)
+                        solar_w=3000, capacity_risk=Risk.WITHIN_TARGET)
         simulation = self.planner(SimulationBatteryPlanner).observe(frame)
         live = self.planner(LiveBatteryPlanner).observe(frame)
         self.assertEqual(simulation.strategy, Strategy.DEGRADED)
@@ -80,7 +71,7 @@ class BatteryPlannerTests(unittest.TestCase):
     def test_live_prefers_reported_discharge_cap_and_publishes_that_order(self):
         first = replace(UNIT, key='first', soc=90)
         second = replace(UNIT, key='second', soc=89, max_discharge_w=100)
-        frame = replace(FRAME, batteries=(first, second), ev=EvState.IDLE)
+        frame = replace(FRAME, batteries=(first, second))
         simulation = self.planner(SimulationBatteryPlanner).observe(frame)
         live = self.planner(LiveBatteryPlanner).observe(frame)
         self.assertEqual([t.key for t in simulation.targets], ['first', 'second'])
@@ -91,7 +82,7 @@ class BatteryPlannerTests(unittest.TestCase):
     def test_simulation_retains_hypothetical_allocation_history(self):
         first = replace(UNIT, key='first', soc=90)
         second = replace(UNIT, key='second', soc=89)
-        frame = replace(FRAME, batteries=(first, second), ev=EvState.IDLE)
+        frame = replace(FRAME, batteries=(first, second))
         planner = self.planner(SimulationBatteryPlanner)
         planner.observe(frame)
         next_frame = fresh(replace(frame, batteries=(replace(first, soc=88), replace(second, soc=90))),
@@ -104,14 +95,14 @@ class BatteryPlannerTests(unittest.TestCase):
             UNIT.capabilities, self_limits=True, zero_discharge=True, zero_charge=True,
             manufacturer_floor=10, native_soc_limits=True,
             discharge_soc=NativeRange(10, 100, 1)))
-        frame = replace(FRAME, batteries=(unit,), ev=EvState.IDLE)
+        frame = replace(FRAME, batteries=(unit,))
         simulation = self.planner(SimulationBatteryPlanner).observe(frame)
         live = self.planner(LiveBatteryPlanner).observe(frame)
         self.assertTrue(simulation.proposals)
         self.assertEqual(live.proposals, ())
 
     def test_ordinary_demand_needs_new_reports_and_twenty_second_hold(self):
-        frame = replace(FRAME, ev=EvState.IDLE, capacity_risk=Risk.WITHIN_TARGET,
+        frame = replace(FRAME, capacity_risk=Risk.WITHIN_TARGET,
                         grid=Reading(800, NOW))
         for kind in PLANNERS:
             with self.subTest(planner=kind.__name__):
@@ -122,8 +113,54 @@ class BatteryPlannerTests(unittest.TestCase):
                 self.assertEqual(planner.observe(fresh(frame, duplicate.now)).strategy,
                                  Strategy.SELF_CONSUMPTION)
 
+    def test_ordinary_discharge_stops_after_low_demand_hold(self):
+        high = replace(FRAME, capacity_risk=Risk.WITHIN_TARGET, grid=Reading(2778, NOW))
+        low = replace(high, grid=Reading(400, NOW))
+        for kind in PLANNERS:
+            with self.subTest(planner=kind.__name__):
+                planner = self.planner(kind)
+                for seconds in (0, 10, 20):
+                    planner.observe(fresh(high, NOW + timedelta(seconds=seconds)))
+                for seconds in (25, 35):
+                    self.assertEqual(planner.observe(fresh(low, NOW + timedelta(seconds=seconds))).strategy,
+                                     Strategy.SELF_CONSUMPTION)
+                self.assertEqual(planner.observe(fresh(low, NOW + timedelta(seconds=45))).strategy,
+                                 Strategy.PRESERVE)
+
+    def test_bounded_grid_charge_uses_headroom_and_expiry_without_ev_interlock(self):
+        unit = replace(UNIT, soc=50, charge_cutoff=80, discharge_cutoff=70, capabilities=replace(
+            UNIT.capabilities, bounded_grid=GridMethod.MANUAL, self_limits=True,
+            limits_across_modes=True, zero_discharge=True, zero_charge=True,
+            manufacturer_floor=10, native_soc_limits=True,
+            charge_soc=NativeRange(10, 100, 1), discharge_soc=NativeRange(10, 100, 1)))
+        frame = replace(FRAME, batteries=(unit,), grid=Reading(500, NOW),
+                        capacity_risk=Risk.WITHIN_TARGET, allowed_import_w=2000,
+                        off_peak_until=NOW + timedelta(minutes=30))
+        plan = self.planner(SimulationBatteryPlanner).observe(frame)
+        self.assertEqual(plan.strategy, Strategy.GRID_CHARGE)
+        lease = plan.targets[0].grid
+        self.assertIsNotNone(lease)
+        self.assertEqual(lease.watts, 800)
+        self.assertEqual(lease.expires_at, NOW + timedelta(minutes=5))
+        self.assertEqual(plan.proposals, (Proposal('battery', Setting.START_GRID, lease),))
+
+        # A missing tariff contract, exhausted headroom or missing native expiry still blocks starts.
+        for invalid in (replace(frame, off_peak_until=None),
+                        replace(frame, allowed_import_w=550),
+                        replace(frame, batteries=(replace(unit, capabilities=replace(
+                            unit.capabilities, bounded_grid=None)),))):
+            with self.subTest(frame=invalid):
+                blocked = self.planner(SimulationBatteryPlanner).observe(invalid)
+                self.assertFalse(any(t.grid for t in blocked.targets))
+                self.assertFalse(any(p.setting is Setting.START_GRID for p in blocked.proposals))
+
+        expired = replace(lease, expires_at=NOW)
+        invalid = replace(frame, batteries=(replace(unit, grid_lease=expired, max_charge_w=800),))
+        self.assertEqual(self.planner(SimulationBatteryPlanner).observe(invalid).proposals,
+                         (Proposal('battery', Setting.STOP_GRID, None),))
+
     def test_backward_clock_reset_preserves_concrete_policy_and_reserve_preference(self):
-        frame = replace(FRAME, ev_peak_correction_w=500)
+        frame = FRAME
         for kind in PLANNERS:
             with self.subTest(planner=kind.__name__):
                 planner = self.planner(kind)

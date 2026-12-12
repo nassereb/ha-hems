@@ -1,7 +1,7 @@
 """Collect HEMS input measurements through a single read-only boundary."""
 
 from collections.abc import Mapping
-from datetime import datetime, tzinfo
+from datetime import datetime
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -20,11 +20,10 @@ class HemsTelemetry:
         hass: HomeAssistant,
         bindings: Mapping[str, str],
         options: Mapping[str, Any],
-        local_tz: tzinfo,
     ) -> None:
         self.meter = MeterTelemetry(hass, bindings)
         self.marstek = MarstekTelemetry(hass, options)
-        self.loads = ApplianceTelemetry(hass, options, local_tz)
+        self.loads = ApplianceTelemetry(hass, options)
 
     @property
     def entity_ids(self) -> set[str]:

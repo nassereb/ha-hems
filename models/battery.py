@@ -24,13 +24,6 @@ class WorkMode(StrEnum):
     TRADE = "trade_mode"
 
 
-class EvState(StrEnum):
-    IDLE = "idle"
-    ACTIVE = "active"
-    RESERVED = "reserved"  # Connected, awaiting a slot or paused; not permission to grid-charge.
-    UNKNOWN = "unknown"
-
-
 class GridMethod(StrEnum):
     SCHEDULE = "bounded_schedule"
     MANUAL = "expiring_manual"
@@ -44,9 +37,7 @@ class Strategy(StrEnum):
     SOLAR = "solar"
     GRID_CHARGE = "grid_charge"
     GRID_BLOCKED = "grid_blocked"
-    EV_PRIORITY = "ev_priority"
     CAPACITY = "capacity"
-    WAIT_EV = "wait_ev"
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,14 +125,11 @@ class FleetSnapshot:
     batteries: tuple[Battery, ...] = ()
     grid: Reading[float] | None = None
     solar_w: float | None = None
-    ev: EvState = EvState.UNKNOWN
-    ev_intervention_exhausted: bool = False
-    ev_quiet_until: datetime | None = None  # Verified no-start interlock, not a cloud poll.
     off_peak_until: datetime | None = None  # Only from a confirmed tariff + fresh meter register.
     capacity_risk: Risk = Risk.WAITING
     reduction_w: float | None = None
     allowed_import_w: float | None = None
-    ev_peak_correction_w: float | None = None
+    peak_correction_w: float | None = None  # Signed adjustment to existing peak support.
 
 
 def underlying_net_demand(s: FleetSnapshot) -> float | None:

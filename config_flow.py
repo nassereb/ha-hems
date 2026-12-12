@@ -40,7 +40,7 @@ from .const import (
     POWER_UNITS,
     TARIFF_REGISTER,
 )
-from .telemetry.loads import EV_POWER, EV_STATUS, LOAD_SOURCES, LOAD_SUGGESTIONS
+from .telemetry.loads import LOAD_SOURCES, LOAD_SUGGESTIONS
 from .telemetry.marstek import (
     BATTERY_DEVICES,
     MARSTEK,
@@ -121,8 +121,6 @@ class HemsConfigFlow(ConfigFlow, domain=DOMAIN):
                 await self.async_set_unique_id(DOMAIN)
                 self._abort_if_unique_id_configured()
                 options = {BATTERY_DEVICES: devices} if devices else {}
-                if devices:
-                    options.update(_ohme_suggestions(self.hass))
                 return self.async_create_entry(title="HEMS", data=mapping, options=options)
         return self._show("user", user_input, errors)
 
@@ -133,11 +131,9 @@ class HemsConfigFlow(ConfigFlow, domain=DOMAIN):
         entry = self._get_reconfigure_entry()
         errors: dict[str, str] = {}
         if user_input is not None:
-            reserved = {
-                entry.options[key]
-                for key in (EV_POWER, EV_STATUS, MEASURED_PV)
-                if key in entry.options
-            } | set(entry.options.get(LOAD_SOURCES, {}).values())
+            reserved = set(entry.options.get(LOAD_SOURCES, {}).values())
+            if source := entry.options.get(MEASURED_PV):
+                reserved.add(source)
             errors = self._validate(user_input, reserved=reserved)
             if not errors:
                 options = dict(entry.options)
@@ -221,23 +217,6 @@ def _valid_fleet(hass: HomeAssistant, devices: list[str]) -> bool:
     )
 
 
-def _ohme_suggestions(hass: HomeAssistant) -> dict[str, str]:
-    registry = er.async_get(hass)
-    power = registry.async_get("sensor.ohme_home_go_power")
-    status = registry.async_get("sensor.ohme_home_go_status")
-    if (
-        power
-        and status
-        and power.platform == status.platform == "ohme"
-        and power.device_id is not None
-        and power.device_id == status.device_id
-        and hass.states.get(power.entity_id) is not None
-        and hass.states.get(status.entity_id) is not None
-    ):
-        return {EV_POWER: power.entity_id, EV_STATUS: status.entity_id}
-    return {}
-
-
 class HemsOptionsFlow(OptionsFlowWithReload):
     """Set mappings, policy and verified commissioning evidence, never runtime arming."""
 
@@ -276,8 +255,7 @@ class HemsOptionsFlow(OptionsFlowWithReload):
                             errors["base"] = "invalid_native_commissioning"
             if not errors:
                 options = dict(self.config_entry.options)
-                for key in (EV_POWER, EV_STATUS, MEASURED_PV):
-                    options.pop(key, None)
+                options.pop(MEASURED_PV, None)
                 return self.async_create_entry(
                     title="",
                     data={
@@ -292,9 +270,6 @@ class HemsOptionsFlow(OptionsFlowWithReload):
             current = dict(self.config_entry.options)
             if BATTERY_DEVICES not in current and len(devices := discover_devices(self.hass)) == 3:
                 current[BATTERY_DEVICES] = devices
-            if not self.config_entry.options or BATTERY_DEVICES not in self.config_entry.options:
-                for key, entity in _ohme_suggestions(self.hass).items():
-                    current.setdefault(key, entity)
         load_editors = {}
         selected_loads = current.get(LOAD_SOURCES, {})
         for key, suggested in LOAD_SUGGESTIONS.items():
@@ -384,14 +359,6 @@ class HemsOptionsFlow(OptionsFlowWithReload):
                     )
                 ),
                 probatio.Optional(BATTERY_DEVICES): _battery_selector(),
-                probatio.Optional(EV_POWER): EntitySelector(
-                    EntitySelectorConfig(
-                        filter={"domain": "sensor", "integration": "ohme", "device_class": "power"}
-                    )
-                ),
-                probatio.Optional(EV_STATUS): EntitySelector(
-                    EntitySelectorConfig(filter={"domain": "sensor", "integration": "ohme"})
-                ),
                 probatio.Optional(MEASURED_PV): EntitySelector(
                     EntitySelectorConfig(filter={"domain": "sensor", "device_class": "power"})
                 ),
@@ -420,35 +387,21 @@ class HemsOptionsFlow(OptionsFlowWithReload):
             errors[BATTERY_DEVICES] = "invalid_fleet"
         registry = er.async_get(self.hass)
         seen = set(self.config_entry.data.values())
-        for key in (EV_POWER, EV_STATUS, MEASURED_PV):
-            if (entity_id := data.get(key)) is None:
-                continue
+        if (entity_id := data.get(MEASURED_PV)) is not None:
             state = self.hass.states.get(entity_id)
             entity = registry.async_get(entity_id)
             if (
                 state is None
                 or entity_id in seen
                 or state.domain != "sensor"
-                or (key in (EV_STATUS, EV_POWER) and (entity is None or entity.platform != "ohme"))
+                or state.attributes.get(ATTR_UNIT_OF_MEASUREMENT) not in POWER_UNITS
                 or (
-                    key != EV_STATUS
-                    and state.attributes.get(ATTR_UNIT_OF_MEASUREMENT) not in POWER_UNITS
-                )
-                or (key == EV_STATUS and "charging" not in state.attributes.get("options", ()))
-                or (
-                    key == MEASURED_PV
-                    and entity is not None
-                    and entity.platform in {DOMAIN, MARSTEK, "forecast_solar", "homewizard", "ohme"}
+                    entity is not None
+                    and entity.platform in {DOMAIN, MARSTEK, "forecast_solar", "homewizard"}
                 )
             ):
-                errors[key] = "invalid_source"
+                errors[MEASURED_PV] = "invalid_source"
             seen.add(entity_id)
-        if not errors and EV_POWER in data and EV_STATUS in data:
-            if (
-                registry.async_get(data[EV_POWER]).device_id
-                != registry.async_get(data[EV_STATUS]).device_id
-            ):
-                errors[EV_STATUS] = "invalid_source"
         for key, entity_id in (data.get(LOAD_SOURCES) or {}).items():
             state = self.hass.states.get(entity_id)
             entity = registry.async_get(entity_id)
@@ -462,7 +415,7 @@ class HemsOptionsFlow(OptionsFlowWithReload):
                     and (
                         entity is None
                         or entity.platform
-                        not in {DOMAIN, MARSTEK, "ohme", "forecast_solar", "homewizard"}
+                        not in {DOMAIN, MARSTEK, "forecast_solar", "homewizard"}
                     )
                 )
             if not valid:

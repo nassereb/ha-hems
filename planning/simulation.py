@@ -3,15 +3,15 @@
 from dataclasses import replace
 from datetime import datetime, tzinfo
 
-from ..models.appliances import Appliance, LoadSnapshot, Recovery, ev_state
-from ..models.battery import Battery, EvState, FleetSnapshot, Setting
+from ..models.appliances import Appliance, LoadSnapshot, Recovery
+from ..models.battery import Battery, FleetSnapshot, Setting
 from ..models.readings import MeterSnapshot, Reading
 from ..models.state import SimulationResult
 from ..settings import BatteryPolicy
 from .appliances import CAPACITY_RISK, ApplianceSupervisor
 from .battery import ReserveSchedule
 from .simulation_battery import SimulationBatteryPlanner
-from .capacity import CapacityAssessment, Risk
+from .capacity import CapacityAssessment
 
 
 class SimulationPipeline:
@@ -50,22 +50,16 @@ class SimulationPipeline:
         loads: tuple[Appliance, ...],
         pv: Reading[float] | None,
     ) -> SimulationResult:
-        simulated_ev = ev_state(loads[0], now, pause_owned=self._loads.ev_pause_owned)
         batteries = self._batteries.observe(
             FleetSnapshot(
                 now=now,
                 batteries=fleet,
                 grid=meter.power,
                 solar_w=pv.value if pv else None,
-                ev=simulated_ev,
-                # This is only a counterfactual plan. The arbiter exposes discharge
-                # into an active EV only after the EV step and unavoidable capacity risk.
-                ev_intervention_exhausted=simulated_ev is EvState.ACTIVE
-                and assessment.risk is Risk.UNAVOIDABLE,
                 capacity_risk=assessment.risk,
                 reduction_w=assessment.required_reduction_w,
                 allowed_import_w=assessment.remaining_allowed_average_w,
-                # Meter register and Ohme status do not prove a tariff or a no-start interlock.
+                # The meter register alone does not prove a tariff contract window.
             )
         )
         coordination = self._loads.observe(

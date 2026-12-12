@@ -18,7 +18,7 @@ _DEMAND_ERROR_WH = 1.0
 _CROSS_CHECK_WH = 5.0
 _POWER_WINDOW = timedelta(seconds=30)
 _MIN_POWER_COVERAGE_S = 10.0
-_LATENCY_S = 40.0  # One usual Ohme cloud poll plus allowance for HA/meter and command time.
+_LATENCY_S = 40.0  # Allow for meter reporting, HA processing and battery response time.
 
 
 class Risk(StrEnum):

@@ -14,7 +14,6 @@ from ..models.battery import (
     UNIT_LIMIT_W,
     Battery,
     BatteryPlan,
-    EvState,
     FleetSnapshot,
     GridLease,
     NativeRange,
@@ -128,7 +127,7 @@ class _BatteryPlanner(ABC):
         self._prior: tuple[Target, ...] = ()
 
     def configure(self, policy: BatteryPolicy) -> None:
-        """Apply policy settings without losing native/EV reconciliation history."""
+        """Apply policy settings without losing native reconciliation history."""
         if (
             policy.discharge_threshold_w != self._policy.discharge_threshold_w
             or policy.discharge_hysteresis_w != self._policy.discharge_hysteresis_w
@@ -151,9 +150,6 @@ class _BatteryPlanner(ABC):
             off_peak_until=s.off_peak_until
             if s.off_peak_until and s.off_peak_until.utcoffset() is not None
             else None,
-            ev_quiet_until=s.ev_quiet_until
-            if s.ev_quiet_until and s.ev_quiet_until.utcoffset() is not None
-            else None,
         )
         if self._last_now is not None and s.now < self._last_now:
             winter_preservation = self.winter_preservation
@@ -173,12 +169,12 @@ class _BatteryPlanner(ABC):
             if self.winter_preservation
             else 0
         )
-        correction = self._peak_correction(s)
+        correction = s.peak_correction_w
         emergency = s.capacity_risk in _RISK or correction is not None
         lease_active = any(b.grid_lease is not None for b in s.batteries)
         self._reconcile(s, emergency, lease_active)
         ready = net is not None and all(_ready(b) for b in s.batteries)
-        self._track_demand(s, net if ready and s.ev is EvState.IDLE and not emergency else None)
+        self._track_demand(s, net if ready and not emergency else None)
         targets = tuple(
             Target(
                 b.key,
@@ -202,11 +198,7 @@ class _BatteryPlanner(ABC):
             blockers.add("observed_ac_limit_exceeded")
         elif emergency:
             strategy = Strategy.CAPACITY
-            # Live EV peak shaving is separate from simulated appliance intervention.
-            if not lease_active and self._wait_for_ev(s, correction):
-                strategy = Strategy.WAIT_EV
-                blockers.add("ev_intervention_first")
-            elif not lease_active and net > 0:
+            if not lease_active and net > 0:
                 # Reduction is incremental to the current import forecast, not an absolute setpoint.
                 active_discharge = sum(max(0.0, b.ac.value) for b in s.batteries)
                 required = (
@@ -231,10 +223,6 @@ class _BatteryPlanner(ABC):
         ):
             strategy = Strategy.SOLAR
             targets = self._allocate(s, targets, min(-net, s.solar_w) - _HEADROOM_W)
-        elif s.ev is not EvState.IDLE:
-            strategy = Strategy.EV_PRIORITY
-            if s.ev is EvState.UNKNOWN:
-                blockers.add("ev_status_unknown")
         elif s.off_peak_until is not None and s.off_peak_until > s.now:
             targets, reason = self._grid_targets(s, targets, net)
             grid_eligible = reason is None
@@ -267,14 +255,6 @@ class _BatteryPlanner(ABC):
         return BatteryPlan(
             strategy, net, reserve, targets, proposals, tuple(sorted(blockers.union(restrictions)))
         )
-
-    @abstractmethod
-    def _peak_correction(self, s: FleetSnapshot) -> float | None:
-        """Choose whether EV peak correction participates in this planner."""
-
-    @abstractmethod
-    def _wait_for_ev(self, s: FleetSnapshot, correction: float | None) -> bool:
-        """Decide whether peak support must wait for EV intervention."""
 
     @abstractmethod
     def _proposals(
@@ -341,7 +321,7 @@ class _BatteryPlanner(ABC):
             self._threshold_since = None
 
     def _reconcile(self, s: FleetSnapshot, emergency: bool, grid_active: bool) -> None:
-        if s.ev is not EvState.IDLE or emergency or (self._grid_was_active and not grid_active):
+        if emergency or (self._grid_was_active and not grid_active):
             self._grid_blocked_until = s.now + _GRID_RECOVERY
         self._grid_was_active = grid_active
         observed = tuple(
@@ -428,9 +408,6 @@ class _BatteryPlanner(ABC):
     def _grid_targets(
         self, s: FleetSnapshot, targets: tuple[Target, ...], net: float
     ) -> tuple[tuple[Target, ...], str | None]:
-        # A tariff register alone, or the absence of EV load, is not a verified quiet window.
-        if s.ev_quiet_until is None:
-            return targets, "ev_no_start_window_unverified"
         if self._grid_blocked_until is not None and s.now < self._grid_blocked_until:
             return targets, "grid_restart_hold"
         if (
@@ -444,7 +421,7 @@ class _BatteryPlanner(ABC):
         )
         if self._site.charge_w is not None:
             available = min(available, self._site.charge_w)
-        safe_end = min(s.off_peak_until, s.ev_quiet_until) - _EXPIRY_BUFFER
+        safe_end = s.off_peak_until - _EXPIRY_BUFFER
         expiry = min(safe_end, s.now + _MAX_LEASE).replace(second=0, microsecond=0)
         active = tuple(b for b in s.batteries if b.grid_lease is not None)
         if len(active) > 1:

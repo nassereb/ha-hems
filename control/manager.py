@@ -246,8 +246,6 @@ class BatteryControlManager:
             return "Peak protection · no eligible battery energy"
         return {
             Strategy.SOLAR: "Leaving solar charging to the batteries",
-            Strategy.EV_PRIORITY: "Waiting for the car to be idle",
-            Strategy.WAIT_EV: "Peak at risk · car charging or its status is unknown",
         }.get(self._live.plan.strategy, "Waiting for reliable meter and battery readings")
 
     def unit_status(self, key: str) -> str:

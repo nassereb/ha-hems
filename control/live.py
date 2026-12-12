@@ -6,9 +6,8 @@ from datetime import datetime, timedelta, tzinfo
 from typing import TYPE_CHECKING, Any
 
 from ..const import CAPACITY_PROTECTION, METER_MAX_AGE, WINTER_PRESERVATION
-from ..models.appliances import Appliance, ev_state
 from ..models.battery import (
-    Battery, BatteryPlan, EvState, FleetSnapshot, Proposal, SiteLimits,
+    Battery, BatteryPlan, FleetSnapshot, Proposal, SiteLimits, Strategy,
 )
 from ..models.readings import Reading
 from ..models.state import LiveControlResult
@@ -54,7 +53,7 @@ class LiveControlPipeline:
                 raise ValueError("Armed live control requires a fresh frame")
             capacity_enabled = self.capacity_control_enabled(executor)
             emergency = capacity_enabled and (
-                frame.capacity_risk in CAPACITY_RISK or frame.ev_peak_correction_w is not None
+                frame.capacity_risk in CAPACITY_RISK or frame.peak_correction_w is not None
             )
             self._configure_live(executor, emergency=emergency)
             if not capacity_enabled and frame.capacity_risk in CAPACITY_RISK:
@@ -142,7 +141,6 @@ class LiveControlPipeline:
         counter: Reading[float] | None,
         fleet: tuple[Battery, ...],
         pv: Reading[float] | None,
-        car: Appliance,
         executor: NativeExecutor,
     ) -> FleetSnapshot:
         risk = capacity.risk if capacity else Risk.WAITING
@@ -180,36 +178,24 @@ class LiveControlPipeline:
                     ),
                 )
             )
-        ev = ev_state(car, now)
-        # A plugged-in car with fresh measured idle power isn't charging. This applies only
-        # to cap-only optimization: never use this to authorize charging or appliance control.
-        if (
-            self.owner_discharge_active(executor)
-            and ev is EvState.RESERVED
-            and (car_w := car.watts(now)) is not None
-            and 0 <= car_w <= 5
-        ):
-            ev = EvState.IDLE
-        ev_peak_correction = None
+        peak_correction = None
         if (
             capacity is not None
             and self.capacity_control_enabled(executor)
-            and ev is EvState.ACTIVE
             and (
                 risk is Risk.AT_RISK
                 or (risk is Risk.WITHIN_TARGET and executor.owned_capacity)
             )
         ):
-            ev_peak_correction = capacity.projected_reduction_w
+            peak_correction = capacity.projected_reduction_w
         return FleetSnapshot(
             now=now,
             batteries=tuple(prepared),
             grid=grid,
             solar_w=pv.value if pv else None,
-            ev=ev,
             capacity_risk=risk,
             reduction_w=capacity.required_reduction_w if capacity else None,
-            ev_peak_correction_w=ev_peak_correction,
+            peak_correction_w=peak_correction,
         )
 
     def candidate(
@@ -230,13 +216,18 @@ class LiveControlPipeline:
             )
             for key, p in self._permissions.items()
         }
+        capacity_enabled = self.capacity_control_enabled(executor)
+        targets = self.plan.targets if self.plan else ()
+        if self.plan and self.plan.strategy is Strategy.CAPACITY and not capacity_enabled:
+            # A queued peak plan must not become ordinary discharge authority.
+            targets = tuple(replace(t, discharge_w=0) for t in targets)
         return live_stage(
             frame,
-            self.plan.targets if self.plan else (),
+            targets,
             permissions,
             executor.armed,
             executor.owned_stops,
             executor.owned_capacity,
             ordinary_reserve=self.plan.reserve if self.plan and self.plan.reserve is not None else 100,
-            capacity_enabled=self.capacity_control_enabled(executor),
+            capacity_enabled=capacity_enabled,
         )

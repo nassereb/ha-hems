@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from enum import IntEnum, StrEnum
 from math import isfinite
 
-from .battery import Battery, BatteryPlan, EvState, Proposal
+from .battery import Battery, BatteryPlan, Proposal
 from ..planning.capacity import CapacityAssessment
 from .readings import Reading
 
@@ -28,7 +28,6 @@ RECOVERY_BOUNDS = {
 
 
 class Load(StrEnum):
-    EV = "ev"
     WASHER = "washer"
     DISHWASHER = "dishwasher"
     DRYER = "dryer"
@@ -44,12 +43,11 @@ class Operation(StrEnum):
 
 class Step(IntEnum):
     STOP_GRID = 1
-    PAUSE_EV = 2
-    DISCHARGE = 3
-    PAUSE_WASHER = 4
-    DISHWASHER_NOTICE = 5
-    DRYER_NOTICE = 6
-    RESUME = 7
+    DISCHARGE = 2
+    PAUSE_WASHER = 3
+    DISHWASHER_NOTICE = 4
+    DRYER_NOTICE = 5
+    RESUME = 6
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -57,12 +55,10 @@ class Appliance:
     load: Load
     operation: Reading[Operation] | None = None
     power: Reading[float] | None = None
-    mode: Reading[str] | None = None
     can_pause: bool = False
     can_resume: bool = False
     session: str | None = None
     pause_marker: str | None = None
-    deadline: datetime | None = None
     restart_w: float | None = None
 
     def watts(self, now: datetime) -> float | None:
@@ -80,16 +76,9 @@ class Appliance:
             return self.operation.value
         return None
 
-    def mode_at(self, now: datetime) -> str | None:
-        return self.mode.value if self.mode and self.mode.is_fresh(now, CONTROL_MAX_AGE) else None
-
     def active(self, now: datetime) -> bool:
         watts = self.watts(now)
-        return (
-            watts is not None
-            and watts >= ACTIVE_W
-            or (self.load is Load.EV and self.state(now) is Operation.ACTIVE)
-        )
+        return watts is not None and watts >= ACTIVE_W
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,14 +109,13 @@ class PauseOwner:
     marker: str
     since: datetime
     restart_w: float
-    previous_mode: str | None = None
 
     @classmethod
     def from_json(cls, load: Load, data: dict) -> PauseOwner:
         since = datetime.fromisoformat(data["since"])
         restart = float(data["restart_w"])
         if (
-            load not in {Load.EV, Load.WASHER}
+            load is not Load.WASHER
             or since.utcoffset() is None
             or not isfinite(restart)
             or restart <= 0
@@ -135,10 +123,9 @@ class PauseOwner:
                 isinstance(data[key], str) and 0 < len(data[key]) <= 200
                 for key in ("session", "marker")
             )
-            or (load is Load.EV and data.get("previous_mode") not in {"smart_charge", "max_charge"})
         ):
             raise ValueError("Invalid pause ownership")
-        return cls(load, data["session"], data["marker"], since, restart, data.get("previous_mode"))
+        return cls(load, data["session"], data["marker"], since, restart)
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,7 +147,6 @@ class Intervention:
     load: Load | None = None
     native: tuple[Proposal, ...] = ()
     session: str | None = None
-    previous_mode: str | None = None
     restart_w: float | None = None
     discharge_before: tuple[tuple[str, float], ...] = ()
     notice: str | None = None
@@ -177,7 +163,6 @@ class Coordination:
     next_step: Intervention | None = None
     notices: tuple[str, ...] = ()
     paused: tuple[Load, ...] = ()
-    ev_priority: bool = False
     grid_inhibited: bool = False
     previous_outcome: str | None = None
     last_notice: str | None = None
@@ -196,15 +181,3 @@ class LoadSnapshot:
         return next(
             (device for device in self.appliances if device.load is load), Appliance(load=load)
         )
-
-
-def ev_state(ev: Appliance, now: datetime, *, pause_owned: bool = False) -> EvState:
-    """Keep ambiguous/paused or plugged sessions out of optional grid charging."""
-    watts, state = ev.watts(now), ev.state(now)
-    if state is Operation.ACTIVE or watts is not None and watts > 50:
-        return EvState.ACTIVE
-    if state in {Operation.PAUSED, Operation.WAITING} or pause_owned:
-        return EvState.RESERVED
-    if watts is not None and state in {Operation.FINISHED, Operation.IDLE}:
-        return EvState.IDLE
-    return EvState.UNKNOWN

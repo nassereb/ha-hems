@@ -17,7 +17,6 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import HemsConfigEntry
-from .models.appliances import Step
 from .models.battery import GridLease, Setting, Strategy, WorkMode
 from .planning.capacity import CapacityAssessment, EnergySource, Risk
 from .const import DOMAIN, MODE
@@ -110,7 +109,6 @@ SENSORS = (
     _power_metric("measured_solar", lambda s: s.measured_pv.value if s.measured_pv else None),
     _power_metric("fleet_charge", lambda s: _fleet_power(s, -1)),
     _power_metric("fleet_discharge", lambda s: _fleet_power(s, 1)),
-    _power_metric("ev_power", lambda s: s.appliances[0].watts(s.evaluated_at)),
     HemsSensorDescription(
         key="fleet_soc",
         translation_key="fleet_soc",
@@ -310,15 +308,11 @@ class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
             state = self.coordinator.data
             plan = state.simulation.coordination
             item = plan.next_step
-            ev = state.appliances[0]
             return {
                 "simulation_only": True,
-                "ev_priority": plan.ev_priority,
                 "optional_grid_charging_inhibited": plan.grid_inhibited,
-                "ev_deadline_hint": ev.deadline.isoformat() if ev.deadline else None,
                 "pending_step": item.public_code if item else None,
                 "affected_load": item.load if item else None,
-                "restore_mode": item.previous_mode if item and item.step is Step.RESUME else None,
                 "confirmation_deadline": item.expires_at.isoformat() if item else None,
                 "previous_outcome": plan.previous_outcome,
                 "owned_pauses": plan.paused,

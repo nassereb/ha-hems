@@ -11,7 +11,6 @@ from ..models.battery import (
     SOLAR_SOC,
     UNIT_LIMIT_W,
     Battery,
-    EvState,
     FleetSnapshot,
     Proposal,
     Setting,
@@ -119,10 +118,8 @@ def stage(
             and b.grid_lease.expires_at.utcoffset() is not None
             and s.now < b.grid_lease.expires_at
             and aligned
-            and s.ev is EvState.IDLE
             and s.off_peak_until is not None
-            and s.ev_quiet_until is not None
-            and b.grid_lease.expires_at <= min(s.off_peak_until, s.ev_quiet_until)
+            and b.grid_lease.expires_at <= s.off_peak_until
             and site.charge_w is not None
             and b.grid_lease.watts <= min(UNIT_LIMIT_W, site.charge_w)
             and all(unit is b or _zeroed(unit, Setting.CHARGE_W) for unit in s.batteries)
@@ -233,14 +230,6 @@ def stage(
         blocked.add("genuine_solar_surplus_unverified")
     if s.capacity_risk in {Risk.STALE, Risk.METER_CONFLICT}:
         blocked.add("capacity_inputs_unreliable")
-    if discharge_total and not (
-        s.ev is EvState.IDLE
-        or (
-            s.capacity_risk in {Risk.AT_RISK, Risk.UNAVOIDABLE}
-            and (s.ev is EvState.RESERVED or s.ev_intervention_exhausted and s.ev is EvState.ACTIVE)
-        )
-    ):
-        blocked.add("ev_discharge_interlock")
     if (
         not aligned
         or net is None
@@ -344,14 +333,12 @@ def stage(
         if t.grid is not None:
             if not (
                 grid_eligible
-                and s.ev is EvState.IDLE
                 and c.bounded_grid == t.grid.method
                 and c.limits_across_modes
                 and t.charge_cutoff <= GRID_SOC
                 and s.off_peak_until is not None
-                and s.ev_quiet_until is not None
                 and t.grid.expires_at.utcoffset() is not None
-                and s.now < t.grid.expires_at <= min(s.off_peak_until, s.ev_quiet_until)
+                and s.now < t.grid.expires_at <= s.off_peak_until
             ):
                 blocked.add("grid_window_or_interlock_unverified")
                 continue
@@ -465,14 +452,11 @@ def live_stage(
             Control.CAPACITY in scopes
             and capacity_enabled
             and (
-                (at_risk and s.ev in {EvState.IDLE, EvState.RESERVED})
+                at_risk
                 or (
-                    s.ev is EvState.ACTIVE
-                    and s.ev_peak_correction_w is not None
-                    and (
-                        s.capacity_risk is Risk.AT_RISK
-                        or (s.capacity_risk is Risk.WITHIN_TARGET and b.key in owned_capacity)
-                    )
+                    s.peak_correction_w is not None
+                    and s.capacity_risk is Risk.WITHIN_TARGET
+                    and b.key in owned_capacity
                 )
             )
         )
@@ -524,13 +508,12 @@ def live_stage(
         )
         restore = (
             owned_stops.get(b.key)
-            if Control.RESERVE in scopes and discharge == 0 and s.ev is not EvState.ACTIVE
+            if Control.RESERVE in scopes and discharge == 0
             else None
         )
         discharge_target = (
             min(t.discharge_w, p.unit_discharge_w, restore if restore is not None else UNIT_LIMIT_W)
             if (can_discharge or restore is not None)
-            and (emergency or s.ev is EvState.IDLE)
             and (emergency or discharge_scope is not Control.CAPACITY or restore is not None)
             and b.soc > floor
             and (not native_floor or b.soc > cutoff)
@@ -541,11 +524,11 @@ def live_stage(
             and not emergency
             and can_discharge
             and discharge_scope is Control.DISCHARGE
-            and s.ev is not EvState.ACTIVE
         ):
             # The emergency strategy cannot supply authority to an ordinary scope.
             discharge_target = min(discharge, p.unit_discharge_w) if b.soc > floor else 0
-        if emergency and s.ev is EvState.ACTIVE and s.capacity_risk is Risk.WITHIN_TARGET:
+        if emergency and s.capacity_risk is Risk.WITHIN_TARGET:
+            # Existing peak support may ease off as the forecast recovers.
             discharge_target = min(discharge_target, discharge)
         if p.owner_ordinary_cap and any(
             unit.key != b.key

@@ -1,4 +1,4 @@
-"""Read-only HA bindings for existing Marstek, Ohme and measured PV entities."""
+"""Read-only HA bindings for existing Marstek and measured PV entities."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass

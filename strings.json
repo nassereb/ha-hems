@@ -47,8 +47,6 @@
         "data": {
           "capacity_target_w": "Quarter-hour import target (W)",
           "battery_devices": "Marstek batteries (all three)",
-          "ev_power": "Ohme charging power",
-          "ev_status": "Ohme charging status",
           "measured_pv": "Measured solar production power"
         },
         "sections": {
@@ -194,7 +192,6 @@
       "fleet_charge": { "name": "Battery charging power" },
       "fleet_discharge": { "name": "Battery discharging power" },
       "fleet_soc": { "name": "Combined battery SOC" },
-      "ev_power": { "name": "EV charging power" },
       "live_readiness": { "name": "Live readiness" },
       "last_success": { "name": "Last successful evaluation" },
       "simulation_sample": { "name": "Simulation sample" },
@@ -209,9 +206,7 @@
           "solar": "Solar capture",
           "grid_charge": "Bounded off-peak charging",
           "grid_blocked": "Off-peak charging blocked",
-          "ev_priority": "EV priority",
-          "capacity": "Capacity protection",
-          "wait_ev": "Capacity protection: check EV first"
+          "capacity": "Capacity protection"
         }
       },
       "underlying_net_demand": { "name": "Net demand before battery compensation" },

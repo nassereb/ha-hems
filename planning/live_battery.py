@@ -1,7 +1,7 @@
-"""Live battery targets with EV peak correction and observed allocation preferences."""
+"""Live battery targets with observed allocation preferences."""
 
 from ..control.permissions import SITE_SOLAR_LIMIT_W, SOLAR_LIMIT_W
-from ..models.battery import Battery, EvState, FleetSnapshot, Proposal, Target
+from ..models.battery import Battery, FleetSnapshot, Proposal, Target
 from .battery import _BatteryPlanner
 
 
@@ -10,14 +10,6 @@ class LiveBatteryPlanner(_BatteryPlanner):
 
     unit_charge_limit_w = SOLAR_LIMIT_W
     fleet_charge_limit_w = SITE_SOLAR_LIMIT_W
-
-    def _peak_correction(self, s: FleetSnapshot) -> float | None:
-        return s.ev_peak_correction_w
-
-    def _wait_for_ev(self, s: FleetSnapshot, correction: float | None) -> bool:
-        return s.ev is EvState.UNKNOWN or (
-            s.ev is EvState.ACTIVE and correction is None and not s.ev_intervention_exhausted
-        )
 
     def _proposals(
         self, s: FleetSnapshot, targets: tuple[Target, ...], *,

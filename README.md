@@ -25,7 +25,7 @@ complete in order. Simulation continues while real control is enabled.
 
 ```mermaid
 flowchart TD
-    Home["Meter, batteries, solar and EV"] --> Read["HEMS reads measurements"]
+    Home["Meter, batteries, solar and appliances"] --> Read["HEMS reads measurements"]
     Read --> Monitor["1. MONITOR<br/>Show measurements and peak risk"]
     Read --> Simulate["2. SIMULATE<br/>Show hypothetical actions"]
     Read --> Control["3. CONTROL<br/>Adjust approved battery settings"]
@@ -42,7 +42,7 @@ HEMS reads entities already available in Home Assistant:
 - **Grid meter:** current import/export and the total imported energy counter.
 - **Batteries:** charge percentage, AC power, operating mode, and native limits.
 - **Solar:** measured production, if configured.
-- **EV and appliances:** configured power and operating-state sensors.
+- **Appliances:** optional power and operating-state sensors.
 
 A **reading** is a value plus the time the source reported it. Old, missing, or
 invalid readings stay unavailable; HEMS does not replace them with zero.
@@ -84,18 +84,13 @@ A forecast is an estimate, not a guarantee that batteries can meet the target.
 
 Simulation calculates hypothetical battery and appliance interventions. It shows
 what the modeled policy proposes and what prevents a proposal from proceeding.
-It can propose pausing an EV or washer, or display dishwasher/dryer notices.
-**HEMS currently does not execute EV or appliance pause/resume commands.**
+It can propose pausing a washer, or display consumption notices for the washer,
+dishwasher, and dryer. **HEMS currently does not execute appliance pause/resume commands.**
 
 Simulation is useful for understanding and evaluating the policy. It is not an
-exact replay of live control: their EV rules, charging ceilings, and allocation
-preferences differ.
-
-For example, during EV charging:
-
-| Simulation | Live control |
-| --- | --- |
-| May propose EV intervention before battery discharge. | Can use eligible batteries to correct a forecast peak while the EV keeps charging. |
+exact replay of live control: their charging ceilings and battery allocation
+preferences differ. Both use total household demand to plan battery support.
+Optional appliance measurements are for monitoring and simulated load interventions.
 
 `SimulationMonitor` collects five-minute summaries of measurements, forecasts,
 risks, blockers, and hypothetical proposals. The **Simulation sample** sensor
@@ -147,18 +142,35 @@ and waits for fresh readback. An uncertain command requires reconciliation; it
 is not blindly retried or rolled back. An external battery setting change can
 disarm HEMS so it does not keep competing with a manual override.
 
-#### Example: the car starts charging
+#### Example: a large appliance starts
 
-1. Grid import rises and the quarter-hour forecast exceeds the target.
-2. The live planner calculates additional battery support.
+1. Grid import rises when an appliance starts using more power.
+2. After sustained demand passes the ordinary discharge threshold, the live
+   planner allows battery support. With the defaults, that means at least
+   **550 W for 20 seconds**, while preserving the ordinary charge reserve.
 3. The safety gate checks authority, charge levels, readings, and power limits.
 4. If allowed, HEMS changes a battery discharge limit and checks the readback.
 5. Measured battery power shows whether the battery is actually helping.
 
-While the EV is charging, once the forecast is back within target, HEMS can keep
-or reduce existing peak support but does not increase it. If battery support is
-insufficient, HEMS may still exceed the target: automatic EV/appliance pausing
-has not been implemented.
+For example, **2,778 W total import** counts as **2,778 W** of household demand,
+regardless of which appliances use that power. A quarter-hour forecast of **1,165 W** does
+not prevent ordinary discharge. Battery charge levels and power limits still
+determine how much support is available.
+
+If the quarter-hour forecast exceeds the target, separate peak protection can
+request support using its emergency reserve. Once the forecast recovers, existing
+peak support can stay or decrease. This works the same for every source of demand.
+If battery support is insufficient, HEMS may still exceed the target.
+
+| Situation | Battery decision, subject to reserves and limits |
+| --- | --- |
+| Total demand stays above 550 W for 20 seconds, forecast within target | Allow ordinary discharge. |
+| Total demand stays below 450 W for 20 seconds | End ordinary discharge. |
+| Quarter-hour forecast exceeds the target | Request peak protection discharge. |
+| Measured solar surplus | Allow solar charging. |
+| Off-peak top-up enabled and eligible | Charge toward the configured top-up target if there is import headroom. |
+
+The 550 W / 450 W examples use the default 500 W threshold and 50 W buffer.
 
 ## Everyday controls
 
@@ -272,7 +284,7 @@ armed capabilities, not delivered power.
 
 HEMS uses existing Home Assistant integrations and entities. It does not open its
 own Modbus connection. Typical inputs come from HomeWizard P1, `marstek_modbus`,
-Ohme, and Home Connect or appliance power sensors.
+and Home Connect or appliance power sensors.
 
 The grid power sensor and cumulative import-energy sensor are required. Other
 meter diagnostics, solar, and load inputs are optional, but missing inputs can
@@ -282,20 +294,23 @@ This is an installation-specific integration, not yet a general controller for
 arbitrary fleet sizes or battery brands.
 
 In HEMS setup/options, select the meter entities and configure the battery, solar,
-EV, and appliance inputs you have. Verify readings before enabling live control.
+and appliance inputs you have. Verify readings before enabling live control.
 Power settings and saved commissioning confirmations serve different purposes:
 a numerical target alone does not grant control permission.
 
 ### Are entity IDs hardcoded?
 
 Some IDs, such as `sensor.p1_meter_power` and household appliance plug IDs, are
-setup suggestions. Runtime meter/EV/appliance/solar reads use the configured IDs.
+setup suggestions. Runtime meter/appliance/solar reads use the configured IDs.
 Marstek entities are resolved from selected devices and registry metadata.
 
-If you rename a configured meter, EV, solar, or appliance entity, check its HEMS
+If you rename a configured meter, solar, or appliance entity, check its HEMS
 selection afterward: those mappings are stored as entity-ID strings. Marstek
 bindings are discovered again at integration setup. HEMS's own entity unique IDs
 are stable across the refactors described by this repository.
+
+Retired HEMS sensors and their unused source selections are removed automatically
+on update. Entities belonging to other integrations are left in place.
 
 ### Install or update through Marketplace
 
@@ -342,7 +357,7 @@ does not require deleting its saved configuration or adding it again.
 | Check battery settings before restarting HEMS | A command is uncertain. Check native settings/readback, then acknowledge the affected battery. |
 | Peak support cap confirmed, no discharge measured | The cap is accepted; check actual battery power and native operating conditions. |
 | Top-up waiting | Check its time window, fleet state, control entities, and available import headroom. |
-| Simulation proposes an EV pause but nothing pauses | Expected: appliance commands are not implemented. |
+| Simulation proposes a washer pause but nothing pauses | Expected: appliance commands are not implemented. |
 
 ## For developers: where to start reading
 
@@ -396,7 +411,7 @@ From this directory, with Python 3.14 or newer:
 python -B -m unittest discover -s tests -v
 ```
 
-Tests cover the planners, reserve/EV differences, permissions, manual overrides,
+Tests cover the planners, appliance-independent battery decisions, reserves, permissions, manual overrides,
 restart reconciliation, Stop HEMS, telemetry normalization/freshness, coordinator
 wiring, and simulation summaries. Home Assistant services, storage, and selected
 framework boundaries are stubbed; the tested policy, telemetry, manager, and

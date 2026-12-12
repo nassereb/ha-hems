@@ -55,7 +55,7 @@ class ApplianceSupervisor:
     def _restore(self, data: dict | None) -> None:
         if not isinstance(data, dict):
             return
-        for load in (Load.EV, Load.WASHER):
+        for load in (Load.WASHER,):
             try:
                 until = datetime.fromisoformat(data["repause_until"][load.value])
                 if until.utcoffset() is not None:
@@ -71,10 +71,14 @@ class ApplianceSupervisor:
                 continue
         notices = data.get("notices", {})
         if isinstance(notices, dict):
+            prefixes = tuple(f"{load}_" for load in Load) + tuple(
+                f"{step.name.lower()}_" for step in Step
+            ) + ("battery_",)
             self._notified = {
                 key: value
                 for key, value in list(notices.items())[-32:]
                 if isinstance(key, str)
+                and key.startswith(prefixes)
                 and len(key) <= 80
                 and isinstance(value, str)
                 and len(value) <= 60
@@ -89,7 +93,6 @@ class ApplianceSupervisor:
                     "marker": owner.marker,
                     "since": owner.since.isoformat(),
                     "restart_w": owner.restart_w,
-                    "previous_mode": owner.previous_mode,
                     "resume_blocked": load in self._resume_blocked,
                 }
                 for load, owner in self._owners.items()
@@ -99,11 +102,6 @@ class ApplianceSupervisor:
             },
             "notices": dict(self._notified),
         }
-
-    @property
-    def ev_pause_owned(self) -> bool:
-        """Even unrevalidated ownership inhibits optional charging, never authorizes resume."""
-        return Load.EV in self._owners
 
     def _notify(self, code: str, bucket: datetime) -> bool:
         key = bucket.isoformat()
@@ -125,14 +123,12 @@ class ApplianceSupervisor:
             and device.state(now) is Operation.PAUSED
             and watts is not None
             and watts <= IDLE_W
-            and (device.load is not Load.EV or device.mode_at(now) == "paused")
         )
 
     def _check_owners(self, s: LoadSnapshot) -> None:
         for load, owner in tuple(self._owners.items()):
             device = s.load(load)
             op = device.state(s.now)
-            mode = device.mode_at(s.now)
             expected_resume = (
                 self._pending is not None
                 and self._pending.step is Step.RESUME
@@ -142,7 +138,6 @@ class ApplianceSupervisor:
                 (device.session is not None and device.session != owner.session)
                 or (device.pause_marker is not None and device.pause_marker != owner.marker)
                 or (op is not None and op is not Operation.PAUSED)
-                or (load is Load.EV and mode is not None and mode != "paused")
             )
             if contradicts and not expected_resume:
                 self._owners.pop(load)
@@ -158,18 +153,10 @@ class ApplianceSupervisor:
                 and self._owner_matches(device, owner, s.now)
                 and device.operation.reported_at > self._boot_at
                 and device.power.reported_at > self._boot_at
-                and (load is not Load.EV or device.mode.reported_at > self._boot_at)
             ):
                 self._unrevalidated.discard(load)
             if s.now - owner.since >= timedelta(seconds=self.recovery.warn_after_seconds):
                 self._notify(f"{load}_pause_duration_warning", owner.since)
-            if (
-                load is Load.EV
-                and device.deadline is not None
-                and device.deadline.utcoffset() is not None
-                and device.deadline - s.now <= timedelta(minutes=30)
-            ):
-                self._notify("ev_deadline_approaching", device.deadline)
 
     def _hold_repause(self, load: Load, now: datetime) -> None:
         self._repause_until[load] = now + timedelta(seconds=self.recovery.minimum_pause_seconds)
@@ -233,23 +220,8 @@ class ApplianceSupervisor:
         ):
             return False
         if p.step is Step.RESUME:
-            if device.session != p.session or not (
-                state is Operation.ACTIVE
-                and watts >= ACTIVE_W
-                or (device.load is Load.EV and state is Operation.WAITING)
-            ):
-                return False
-            return device.load is not Load.EV or (
-                device.mode_at(s.now) == p.previous_mode and device.mode.reported_at > after
-            )
-        return (
-            state is Operation.PAUSED
-            and watts <= IDLE_W
-            and (
-                device.load is not Load.EV
-                or (device.mode_at(s.now) == "paused" and device.mode.reported_at > after)
-            )
-        )
+            return device.session == p.session and state is Operation.ACTIVE and watts >= ACTIVE_W
+        return state is Operation.PAUSED and watts <= IDLE_W
 
     def _finish_pending(self, s: LoadSnapshot, receipt: CommandReceipt | None) -> None:
         p = self._pending
@@ -266,7 +238,7 @@ class ApplianceSupervisor:
         ack = self._receipt
         after = ack.submitted_at if ack else p.proposed_at
         already_stopped = False
-        if p.step in {Step.PAUSE_EV, Step.PAUSE_WASHER}:
+        if p.step is Step.PAUSE_WASHER:
             device = s.load(p.load)
             watts = device.watts(s.now)
             already_stopped = (
@@ -295,7 +267,7 @@ class ApplianceSupervisor:
             )
             if (
                 not already_stopped
-                and p.step in {Step.PAUSE_EV, Step.PAUSE_WASHER}
+                and p.step is Step.PAUSE_WASHER
                 and ack
                 and ack.accepted
             ):
@@ -313,7 +285,6 @@ class ApplianceSupervisor:
                         ack.pause_marker,
                         device.operation.reported_at,
                         p.restart_w,
-                        p.previous_mode,
                     )
                     self._resume_blocked.discard(p.load)
             elif p.step is Step.RESUME:
@@ -352,18 +323,15 @@ class ApplianceSupervisor:
         device: Appliance | None = None,
         native: tuple[Proposal, ...] = (),
         notice: str | None = None,
-        owner: PauseOwner | None = None,
     ) -> Intervention:
         self._serial += 1
-        timeout = 75 if step in {Step.PAUSE_EV, Step.RESUME} else 35
+        timeout = 75 if step is Step.RESUME else 35
         if notice:
             timeout = 10
         elif s.capacity.risk is Risk.UNAVOIDABLE or s.capacity.remaining_s < 45:
             timeout = min(timeout, max(5, s.capacity.remaining_s / 2), 15)
         restart = None
-        mode = None
         if device is not None:
-            mode = owner.previous_mode if owner else device.mode_at(s.now)
             estimate = device.restart_w
             if estimate is None or not isfinite(estimate) or estimate <= 0:
                 estimate = _HEATER_RESTART_W if device.load is Load.WASHER else 0
@@ -386,22 +354,19 @@ class ApplianceSupervisor:
             device.load if device else None,
             native,
             device.session if device else None,
-            mode,
             restart,
             starting,
             notice,
         )
         return self._pending
 
-    def _resume_candidate(self, s: LoadSnapshot) -> tuple[Appliance, PauseOwner] | None:
+    def _resume_candidate(self, s: LoadSnapshot) -> Appliance | None:
         if not self._owners or self._resume_after is not None and self._resume_after > s.now:
             return None
-        for load in (Load.EV, Load.WASHER):  # An owned or uncertain EV pause retains priority.
+        for load in (Load.WASHER,):
             owner = self._owners.get(load)
             if owner is None:
                 continue
-            if load is Load.WASHER and s.load(Load.EV).state(s.now) is Operation.WAITING:
-                return None
             device = s.load(load)
             if (
                 load in self._unrevalidated
@@ -424,7 +389,7 @@ class ApplianceSupervisor:
                 > min(c.target_w, c.remaining_allowed_average_w)
             ):
                 return None
-            return device, owner
+            return device
         return None
 
     def observe(self, s: LoadSnapshot, receipt: CommandReceipt | None = None) -> Coordination:
@@ -441,12 +406,6 @@ class ApplianceSupervisor:
         }
         self._check_owners(s)
         self._finish_pending(s, receipt)
-        ev = s.load(Load.EV)
-        priority = (
-            ev.active(s.now)
-            or ev.state(s.now) in {Operation.PAUSED, Operation.WAITING}
-            or self.ev_pause_owned
-        )
         urgent = s.capacity.risk in CAPACITY_RISK
         fresh = self._fresh_meter(s)
         if (
@@ -464,7 +423,6 @@ class ApplianceSupervisor:
             and self._receipt is None
             and fresh
             and s.capacity.risk is Risk.WITHIN_TARGET
-            and (self._pending.step is not Step.STOP_GRID or not priority)
         ):
             if self._pending.step is Step.STOP_GRID:
                 self._stop_signature = ()
@@ -498,20 +456,20 @@ class ApplianceSupervisor:
         pending = self._pending
         if (
             charge_stop
-            and (priority or urgent)
+            and urgent
             and stop_signature != self._stop_signature
             and (pending is None or pending.step is not Step.STOP_GRID and self._receipt is None)
         ):
             # A safety stop may pre-empt an unsubmitted proposal, not a dispatched transaction.
             self._issue(s, Step.STOP_GRID, native=charge_stop)
             self._stop_signature = stop_signature
-            return self._view("proposal_only", priority, True)
+            return self._view("proposal_only", True)
         if pending is not None:
-            return self._view("waiting_reassessment", priority, True)
+            return self._view("waiting_reassessment", True)
         if not fresh:
-            return self._view("meter_unreliable", priority, True)
+            return self._view("meter_unreliable", True)
         if urgent:
-            return self._intervene(s, priority)
+            return self._intervene(s)
         candidate = self._resume_candidate(s) if stable else None
         if candidate is not None:
             self._recovery_since = self._recovery_since or s.now
@@ -520,24 +478,19 @@ class ApplianceSupervisor:
             ) and s.capacity.evidence.as_of >= self._recovery_since + timedelta(
                 seconds=self.recovery.hold_seconds
             ):
-                self._issue(s, Step.RESUME, device=candidate[0], owner=candidate[1])
+                self._issue(s, Step.RESUME, device=candidate)
                 self._recovery_since = None
-                return self._view("proposal_only", priority, True)
+                return self._view("proposal_only", True)
         else:
             self._recovery_since = None
         return self._view(
             "hold_owned_pause" if self._owners else "monitoring",
-            priority,
-            priority
-            or bool(self._owners)
-            or ev.state(s.now) not in {Operation.FINISHED, Operation.IDLE}
-            or ev.watts(s.now) is None,
+            bool(self._owners),
         )
 
-    def _intervene(self, s: LoadSnapshot, priority: bool) -> Coordination:
+    def _intervene(self, s: LoadSnapshot) -> Coordination:
         for step in (
             Step.STOP_GRID,
-            Step.PAUSE_EV,
             Step.DISCHARGE,
             Step.PAUSE_WASHER,
             Step.DISHWASHER_NOTICE,
@@ -563,20 +516,17 @@ class ApplianceSupervisor:
                     for c in s.battery_plan.proposals
                     if c.setting not in {Setting.START_GRID, Setting.STOP_GRID}
                 )
-                ev = s.load(Load.EV)
                 if (
                     native
                     and native not in self._native_seen
                     and any(t.discharge_w for t in s.battery_plan.targets)
-                    and (not ev.active(s.now) or s.capacity.risk is Risk.UNAVOIDABLE)
                     and not any(b.grid_lease is not None for b in s.batteries)
                 ):
                     self._native_seen.add(native)
                     self._issue(s, step, native=native)
-                    return self._view("proposal_only", priority, True)
+                    return self._view("proposal_only", True)
             else:
                 load = {
-                    Step.PAUSE_EV: Load.EV,
                     Step.PAUSE_WASHER: Load.WASHER,
                     Step.DISHWASHER_NOTICE: Load.DISHWASHER,
                     Step.DRYER_NOTICE: Load.DRYER,
@@ -585,40 +535,28 @@ class ApplianceSupervisor:
                 if not device.active(s.now):
                     continue
                 if (
-                    step in {Step.PAUSE_EV, Step.PAUSE_WASHER}
+                    step is Step.PAUSE_WASHER
                     and device.can_pause
                     and device.state(s.now) is Operation.ACTIVE
                     and (device.watts(s.now) or 0) >= ACTIVE_W
-                    and (
-                        load is not Load.EV
-                        or device.mode_at(s.now) in {"smart_charge", "max_charge"}
-                    )
                     and (load not in self._repause_until or s.capacity.risk is Risk.UNAVOIDABLE)
                 ):
-                    if (
-                        load is Load.EV
-                        and device.deadline is not None
-                        and device.deadline.utcoffset() is not None
-                        and device.deadline - s.now <= timedelta(minutes=30)
-                    ):
-                        self._notify("ev_deadline_approaching", device.deadline)
                     self._issue(s, step, device=device)
-                    return self._view("proposal_only", priority, True)
+                    return self._view("proposal_only", True)
                 code = f"{load}_consumption_notice"
                 if self._notify(code, s.capacity.quarter.start):
                     self._issue(s, step, device=device, notice=code)
-                    return self._view("proposal_only", priority, True)
+                    return self._view("proposal_only", True)
         self._rank = Step.RESUME
-        return self._view("capacity_options_exhausted", priority, True)
+        return self._view("capacity_options_exhausted", True)
 
-    def _view(self, status: str, priority: bool, grid_inhibited: bool) -> Coordination:
+    def _view(self, status: str, grid_inhibited: bool) -> Coordination:
         return Coordination(
             status,
             self._pending,
             tuple(self._notices),
             tuple(sorted(self._owners)),
-            priority or self.ev_pause_owned,
-            grid_inhibited or self.ev_pause_owned,
+            grid_inhibited,
             self._last_outcome,
             next(reversed(self._notified), None),
         )

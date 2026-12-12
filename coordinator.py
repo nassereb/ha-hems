@@ -60,7 +60,7 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
             target_w=float(entry.options.get(CAPACITY_TARGET, DEFAULT_CAPACITY_TARGET_W)),
             local_tz=local_tz,
         )
-        self.telemetry = HemsTelemetry(hass, entry.data, entry.options, local_tz)
+        self.telemetry = HemsTelemetry(hass, entry.data, entry.options)
         self.simulation = SimulationPipeline(
             local_tz=local_tz, reserve_schedule=self.reserve_schedule,
             policy=BatteryPolicy.from_options(entry.options),
@@ -138,8 +138,11 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
 
     async def async_load_ownership(self) -> None:
         """Restore records; current observations still need to revalidate ownership."""
-        self.simulation.restore_ownership(await self._ownership.async_load())
+        stored = await self._ownership.async_load()
+        self.simulation.restore_ownership(stored)
         self._storage_snapshot = self.simulation.storage_data()
+        if stored is not None and stored != self._storage_snapshot:
+            await self._ownership.async_save(self._storage_snapshot)
         await self.native.async_load()
 
     async def async_flush_ownership(self) -> None:
@@ -271,7 +274,7 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
             now=snapshot.observed_at, capacity=capacity,
             grid=snapshot.meter.power, counter=snapshot.meter.imported_energy,
             fleet=snapshot.fleet, pv=snapshot.measured_pv,
-            car=snapshot.appliances[0], executor=self.native,
+            executor=self.native,
         )
 
     def _native_candidate(self, frame: FleetSnapshot):
