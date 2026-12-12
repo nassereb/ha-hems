@@ -177,6 +177,8 @@ The 550 W / 450 W examples use the default 500 W threshold and 50 W buffer.
 | Control | What it does |
 | --- | --- |
 | **Automatic management** | Enables approved automatic battery discharge control. Turning it off leaves the separate top-up feature alone. |
+| **Ordinary discharge threshold** | Sets the demand threshold for ordinary discharge: 100-3,000 W, default 500 W. |
+| **Ordinary discharge buffer** | Adds a margin above/below the threshold to avoid frequent switching; default 50 W. |
 | **Capacity protection** | Allows armed, approved batteries to help limit quarter-hour import. Turning it off keeps monitoring running. |
 | **Winter energy preservation** | Uses the time-based reserve for ordinary discharge. Some owner-approved configurations require it to stay enabled. |
 | **Off-peak battery top-up** | Separately enables overnight/weekend charging, subject to its own checks. |
@@ -196,6 +198,20 @@ change battery settings.
 
 Stopping HEMS relinquishes its authority. It is not a physical battery shutdown
 and does not promise to undo every previously confirmed native setting.
+
+### Set the ordinary discharge threshold
+
+Open the **HEMS device > Configuration** and adjust **Ordinary discharge threshold**.
+It applies to both live control and simulation and is saved across restarts.
+
+For example, with a **1,000 W** threshold and **50 W** buffer:
+
+- Start ordinary discharge after demand stays at or above **1,050 W for 20 seconds**.
+- End ordinary discharge after demand stays at or below **950 W for 20 seconds**.
+
+Changing this policy setting disarms automatic management; enable it again after
+making your changes. Battery reserves, power limits, and separate peak protection
+still apply.
 
 ### Reserves: ordinary use versus peak protection
 

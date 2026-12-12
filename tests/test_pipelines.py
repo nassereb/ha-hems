@@ -223,6 +223,33 @@ class LivePipelineTests(unittest.TestCase):
         self.assertIsNone(frame.batteries[0].capabilities.manufacturer_floor)
         self.assertIsNot(frame.batteries[0], UNIT)
 
+    def test_configured_threshold_controls_live_discharge_start_and_stop(self):
+        self.options.update(discharge_threshold_w=1000, discharge_hysteresis_w=50)
+        capacity = assessment(Risk.WITHIN_TARGET, predicted=1165)
+        reports = [(0, 800), (10, 800), (20, 800),
+                   (25, 1050), (35, 1050), (45, 1050),
+                   (50, 1000), (55, 950), (65, 950), (75, 950)]
+        for seconds, demand in reports:
+            with self.subTest(seconds=seconds, demand=demand):
+                now = NOW + timedelta(seconds=seconds)
+                unit = replace(UNIT, ac=Reading(0, now), max_discharge_w=800 if seconds > 45 else 0)
+                frame = self.frame(
+                    now=now, grid=Reading(demand, now), counter=Reading(1000, now), fleet=(unit,),
+                    capacity=replace(capacity, evidence=replace(capacity.evidence, as_of=now)),
+                )
+                result = self.pipeline.observe(frame, self.executor, TOP_UP)
+                expected = Strategy.SELF_CONSUMPTION if 45 <= seconds < 75 else Strategy.PRESERVE
+                self.assertEqual(result.plan.strategy, expected)
+                candidate = self.pipeline.candidate(frame, self.executor, top_up_engaged=False)
+                if seconds == 45:
+                    self.assertEqual(candidate, (
+                        Proposal("battery", Setting.DISCHARGE_W, 800), Control.DISCHARGE,
+                    ))
+                elif seconds == 75:
+                    self.assertEqual(candidate, (
+                        Proposal("battery", Setting.DISCHARGE_W, 0), Control.DISCHARGE,
+                    ))
+
     def test_peak_support_is_retained_within_target_only_when_owned(self):
         within = assessment(Risk.WITHIN_TARGET, predicted=2400)
         self.assertIsNone(self.frame(capacity=within).peak_correction_w)

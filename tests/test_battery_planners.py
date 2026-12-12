@@ -11,7 +11,7 @@ from hems.models.readings import Reading
 from hems.planning.capacity import Risk
 from hems.planning.simulation_battery import SimulationBatteryPlanner
 from hems.planning.live_battery import LiveBatteryPlanner
-from hems.settings import BatteryPolicy, UnitCaps
+from hems.settings import BatteryPolicy, UnitCaps, update_number
 
 
 PLANNERS = (SimulationBatteryPlanner, LiveBatteryPlanner)
@@ -126,6 +126,24 @@ class BatteryPlannerTests(unittest.TestCase):
                                      Strategy.SELF_CONSUMPTION)
                 self.assertEqual(planner.observe(fresh(low, NOW + timedelta(seconds=45))).strategy,
                                  Strategy.PRESERVE)
+
+    def test_saved_threshold_changes_both_planners(self):
+        options = update_number({}, 'discharge_threshold_w', 1000)
+        for kind in PLANNERS:
+            with self.subTest(planner=kind.__name__):
+                planner = self.planner(kind, policy=BatteryPolicy.from_options(options))
+                frame = replace(FRAME, capacity_risk=Risk.WITHIN_TARGET, grid=Reading(800, NOW))
+                for seconds in (0, 10, 20):
+                    plan = planner.observe(fresh(frame, NOW + timedelta(seconds=seconds)))
+                self.assertEqual(plan.strategy, Strategy.PRESERVE)
+                frame = replace(frame, grid=Reading(1050, NOW))
+                for seconds in (25, 35, 45):
+                    plan = planner.observe(fresh(frame, NOW + timedelta(seconds=seconds)))
+                self.assertEqual(plan.strategy, Strategy.SELF_CONSUMPTION)
+
+        for invalid in (99, 3001, 500.5, True, float('nan'), float('inf')):
+            with self.subTest(value=invalid), self.assertRaises(ValueError):
+                update_number({}, 'discharge_threshold_w', invalid)
 
     def test_bounded_grid_charge_uses_headroom_and_expiry_without_ev_interlock(self):
         unit = replace(UNIT, soc=50, charge_cutoff=80, discharge_cutoff=70, capabilities=replace(

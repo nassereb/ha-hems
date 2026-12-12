@@ -295,7 +295,7 @@ class _BatteryPlanner(ABC):
         )
 
     def _track_demand(self, s: FleetSnapshot, net: float | None) -> None:
-        """500 W ±50 W Schmitt trigger; advance only on a new meter report."""
+        """Apply the configured demand threshold and buffer on new meter reports."""
         if net is None:
             self._ordinary = False
             self._threshold_since = self._last_grid_report = None

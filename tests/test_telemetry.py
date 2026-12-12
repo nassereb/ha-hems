@@ -14,6 +14,7 @@ from hems.const import GRID_POWER, IMPORT_ENERGY, MONTHLY_PEAK, NATIVE_DEMAND, T
 from hems.control.permissions import NATIVE_PERMITS
 from hems.models.battery import WorkMode
 from hems.diagnostics import summary
+from hems.settings import number_value, update_number
 
 with home_assistant_boundaries():
     from hems.coordinator import HemsCoordinator
@@ -197,6 +198,17 @@ class TelemetryTests(unittest.TestCase):
         frame = coordinator.native.observe.call_args.args[0]
         self.assertIs(frame.grid, coordinator.data.meter.power)
         self.assertEqual(frame.now, coordinator.data.evaluated_at)
+
+    def test_ordinary_threshold_is_saved_and_loaded_after_setup(self):
+        coordinator = self.coordinator()
+        def save(entry, *, options):
+            entry.options = options
+            return True
+        self.hass.config_entries = SimpleNamespace(async_update_entry=Mock(side_effect=save))
+        coordinator.update_simulation_options(update_number(OPTIONS, 'discharge_threshold_w', 1000))
+        reloaded = HemsCoordinator(self.hass, coordinator.config_entry)
+        self.assertEqual(number_value(reloaded.config_entry.options, 'discharge_threshold_w'), 1000)
+        self.assertFalse(reloaded.native.active)
 
     def test_executor_precheck_reads_new_values_instead_of_published_data(self):
         coordinator = self.coordinator()
