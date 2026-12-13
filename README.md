@@ -212,11 +212,18 @@ charge limits, return to Self Consumption mode, reserve, and capacity protection
 Automatic management does not automatically arm all of these capabilities.
 Enabling native controls requires a direct Home Assistant administrator action.
 
-**After a Home Assistant restart or integration setup, automatic authority and
-off-peak top-up start off.** Saved options remain, but controls need enabling
-again. If a command was interrupted, check battery settings and use the relevant
-acknowledgement button before rearming. Acknowledgement does not itself rearm or
-change battery settings.
+**Automatic management and Off-peak battery top-up remember their on/off choices
+across Home Assistant restarts and integration reloads.** Both start off on first
+installation. Previously enabled controls wait for fresh readings and their
+normal checks before resuming; the switches remain on while waiting. Top-up also
+waits for RS485 overrides to clear, then follows the configured off-peak window,
+power, and charge target. An interrupted native command still requires inspection
+and acknowledgement before automatic management can resume.
+
+Turning a switch off cancels its pending resume. **Stop HEMS** saves both off.
+Changing the meter or battery fleet clears these saved choices. Advanced
+per-battery capability switches remain session-only. Runtime faults and manual
+overrides still pause control; startup restoration does not repeatedly rearm it.
 
 Stopping HEMS relinquishes its authority. It is not a physical battery shutdown
 and does not promise to undo every previously confirmed native setting.
@@ -365,7 +372,8 @@ Marketplace, and restart. Keep the existing HEMS integration entry and `.storage
 configuration. Check logs, readings, and settings before re-enabling control.
 
 Later releases appear through Marketplace's update entity. Install the update,
-restart Home Assistant, and re-enable the controls you use after checking readings.
+restart Home Assistant, and check readings. The two household control switches
+resume their saved choices when the normal checks pass.
 
 ### Deploy manually
 

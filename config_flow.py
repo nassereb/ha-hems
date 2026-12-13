@@ -31,12 +31,14 @@ from homeassistant.helpers.selector import (
 from .models.appliances import RECOVERY_BOUNDS, RECOVERY_DEFAULTS, RECOVERY_OPTIONS, Recovery
 from .planning.battery import DEFAULT_WINTER, WINTER_PROFILE, parse_winter_profile
 from .const import (
+    AUTOMATIC_MANAGEMENT,
     CAPACITY_TARGET,
     DEFAULT_CAPACITY_TARGET_W,
     DOMAIN,
     GRID_POWER,
     IMPORT_ENERGY,
     METER_INPUTS,
+    OFF_PEAK_TOP_UP,
     POWER_UNITS,
     TARIFF_REGISTER,
 )
@@ -139,6 +141,8 @@ class HemsConfigFlow(ConfigFlow, domain=DOMAIN):
                 options = dict(entry.options)
                 if user_input != entry.data:
                     options.pop(NATIVE_PERMITS, None)
+                    options[AUTOMATIC_MANAGEMENT] = False
+                    options[OFF_PEAK_TOP_UP] = False
                 return self.async_update_reload_and_abort(entry, data=user_input, options=options)
         return self._show("reconfigure", entry.data if user_input is None else user_input, errors)
 
@@ -256,6 +260,9 @@ class HemsOptionsFlow(OptionsFlowWithReload):
             if not errors:
                 options = dict(self.config_entry.options)
                 options.pop(MEASURED_PV, None)
+                if submitted_fleet != saved_fleet:
+                    options[AUTOMATIC_MANAGEMENT] = False
+                    options[OFF_PEAK_TOP_UP] = False
                 return self.async_create_entry(
                     title="",
                     data={

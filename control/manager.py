@@ -7,7 +7,10 @@ from typing import TYPE_CHECKING, Any
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
-from ..const import CAPACITY_PROTECTION, TOP_UP_POWER, TOP_UP_TARGET, WINTER_PRESERVATION
+from ..const import (
+    AUTOMATIC_MANAGEMENT, CAPACITY_PROTECTION, OFF_PEAK_TOP_UP,
+    TOP_UP_POWER, TOP_UP_TARGET, WINTER_PRESERVATION,
+)
 from ..models.battery import IDLE_W, Strategy, WorkMode
 from ..planning.battery import WINTER_PROFILE, ReserveSchedule, parse_winter_profile
 from ..settings import SHOW_NOTICES
@@ -28,7 +31,7 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class BatteryControlManager:
-    """Manage session authority; native safety and command confirmation stay in the executor."""
+    """Persist household choices; native safety and confirmation stay in the executor."""
 
     def __init__(
         self,
@@ -52,7 +55,51 @@ class BatteryControlManager:
         self.permissions = permissions
         self._refresh = refresh
         self._state = state
-        # Construction never restores authority or writes to a battery.
+        # Restore operator intent only. Fresh observations must pass normal checks.
+        self._resume_automatic = entry.options.get(AUTOMATIC_MANAGEMENT, False) is True
+        self._resume_top_up = entry.options.get(OFF_PEAK_TOP_UP, False) is True
+
+    def _save_enabled(self, key: str, enabled: bool) -> None:
+        if self._entry.options.get(key) is enabled:
+            return
+        self._hass.config_entries.async_update_entry(
+            self._entry, options={**self._entry.options, key: enabled}
+        )
+
+    @property
+    def automatic_enabled(self) -> bool:
+        return self._resume_automatic or self.discharge_managed
+
+    @property
+    def top_up_enabled(self) -> bool:
+        return self._resume_top_up or self._top_up.enabled
+
+    def set_top_up(self, enabled: bool) -> None:
+        if enabled:
+            self._top_up.enable()
+        else:
+            self._top_up.disable()
+        self._resume_top_up = False
+        self._save_enabled(OFF_PEAK_TOP_UP, enabled)
+        self._refresh()
+
+    def resume_saved_controls(self) -> None:
+        """Retry startup readiness only; never automatically rearm a running fault."""
+        if self._resume_automatic:
+            try:
+                self.start_automatic()
+            except HomeAssistantError:
+                pass  # The next observation retries without bypassing arming checks.
+        elif not self.discharge_managed and self._entry.options.get(AUTOMATIC_MANAGEMENT):
+            # A manual override or runtime fault must remain off after restart too.
+            self._save_enabled(AUTOMATIC_MANAGEMENT, False)
+        if self._resume_top_up:
+            try:
+                self._top_up.enable(restoring=True)
+            except HomeAssistantError as err:
+                self._top_up.status = f"Waiting to resume: {err}"
+            else:
+                self._resume_top_up = False
 
     @staticmethod
     def load_permissions(
@@ -96,7 +143,8 @@ class BatteryControlManager:
         if self._native.active and any(
             options.get(key) != self._entry.options.get(key)
             for key in options.keys() | self._entry.options.keys()
-            if key not in {SHOW_NOTICES, TOP_UP_POWER, TOP_UP_TARGET}
+            if key not in {SHOW_NOTICES, TOP_UP_POWER, TOP_UP_TARGET,
+                           AUTOMATIC_MANAGEMENT, OFF_PEAK_TOP_UP}
         ):
             for key in tuple(self._native.armed):
                 self._native.disarm(key, reason="policy_changed_disarmed")
@@ -162,6 +210,8 @@ class BatteryControlManager:
     def start_automatic(self) -> None:
         """Arm approved cap control only. Never take over a manual unit."""
         if self.discharge_managed:
+            self._resume_automatic = False
+            self._save_enabled(AUTOMATIC_MANAGEMENT, True)
             return
         eligible = [
             key for key, proof in self.permissions.items() if proof.allows(Control.DISCHARGE)
@@ -183,13 +233,18 @@ class BatteryControlManager:
                 failure = err
         if not self.discharge_managed:
             raise HomeAssistantError(str(failure or "No approved battery is ready for control"))
+        self._resume_automatic = False
+        self._save_enabled(AUTOMATIC_MANAGEMENT, True)
 
     def stop_automatic(self, *, include_top_up: bool = True) -> None:
         """Relinquish discharge authority; Stop HEMS also releases its own top-up."""
+        self._resume_automatic = False
+        self._save_enabled(AUTOMATIC_MANAGEMENT, False)
         if include_top_up:
-            self._top_up.disable()
+            self.set_top_up(False)
         for key in tuple(self._native.armed):
             self._native.disarm(key, reason="user_stopped")
+        self._refresh()
 
     @property
     def owner_discharge_active(self) -> bool:
@@ -208,6 +263,8 @@ class BatteryControlManager:
         if self._native.needs_reconciliation:
             return "Check battery settings before restarting HEMS"
         if not self.discharge_managed:
+            if self._resume_automatic:
+                return "Waiting to resume automatic management after restart"
             if "external_change_disarmed" in self._native.status.values():
                 return "Paused after a battery setting changed"
             if not self.permissions:

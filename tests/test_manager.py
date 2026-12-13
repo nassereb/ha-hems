@@ -32,7 +32,9 @@ class BatteryControlManagerTests(unittest.IsolatedAsyncioTestCase):
         self.state = SimpleNamespace(fleet=self.fleet)
         self.frame = FleetSnapshot(now=NOW, batteries=self.fleet, grid=Reading(1000, NOW))
         self.telemetry = SimpleNamespace(batteries=Mock(side_effect=lambda now: self.fleet))
-        self.top_up = SimpleNamespace(disable=Mock())
+        self.top_up = SimpleNamespace(enabled=False, status='Off')
+        self.top_up.enable = Mock(side_effect=lambda **kwargs: setattr(self.top_up, 'enabled', True))
+        self.top_up.disable = Mock(side_effect=lambda: setattr(self.top_up, 'enabled', False))
         self.refresh = Mock()
         self.update = Mock(side_effect=lambda entry, *, options: setattr(entry, 'options', options))
         self.hass = SimpleNamespace(is_stopping=False,
@@ -56,6 +58,84 @@ class BatteryControlManagerTests(unittest.IsolatedAsyncioTestCase):
         self.fleet += (replace(UNIT, key=key),)
         self.frame = replace(self.frame, batteries=self.fleet)
         self.state.fleet = self.fleet
+
+    def restart(self):
+        self.native = NativeExecutor(self.hass, 'test', self.adapter, lambda now: self.frame,
+                                     lambda frame: None, Mock())
+        self.top_up.enabled = False
+        self.manager = BatteryControlManager(
+            self.hass, self.entry, telemetry=self.telemetry, native=self.native,
+            live=self.live, top_up=self.top_up, permissions=self.permissions,
+            refresh=self.refresh, state=lambda: self.state,
+        )
+
+    def test_on_preferences_resume_after_restart_without_writing_at_construction(self):
+        self.manager.start_automatic()
+        self.manager.set_top_up(True)
+        self.restart()
+        self.assertTrue(self.manager.automatic_enabled)
+        self.assertTrue(self.manager.top_up_enabled)
+        self.assertFalse(self.manager.discharge_managed)
+        self.adapter.write.assert_not_called()
+        self.manager.resume_saved_controls()
+        self.assertTrue(self.manager.discharge_managed)
+        self.assertTrue(self.top_up.enabled)
+        self.top_up.enable.assert_called_with(restoring=True)
+
+    def test_off_preferences_stay_off_after_restart(self):
+        self.manager.start_automatic()
+        self.manager.set_top_up(True)
+        self.manager.stop_automatic()
+        self.restart()
+        self.manager.resume_saved_controls()
+        self.assertFalse(self.manager.automatic_enabled)
+        self.assertFalse(self.manager.top_up_enabled)
+
+    def test_resume_retries_missing_readings_but_not_runtime_disarm(self):
+        self.manager.start_automatic()
+        self.restart()
+        self.frame = replace(self.frame, batteries=(replace(UNIT, soc=None),))
+        self.manager.resume_saved_controls()
+        self.assertTrue(self.manager.automatic_enabled)
+        self.assertFalse(self.manager.discharge_managed)
+        self.frame = replace(self.frame, batteries=(UNIT,))
+        self.manager.resume_saved_controls()
+        self.assertTrue(self.manager.discharge_managed)
+        self.manager.disarm('battery')
+        self.manager.resume_saved_controls()
+        self.assertFalse(self.manager.automatic_enabled)
+        self.assertFalse(self.entry.options['automatic_management'])
+
+    def test_stop_cancels_pending_resume(self):
+        self.manager.start_automatic()
+        self.manager.set_top_up(True)
+        self.restart()
+        self.manager.stop_automatic()
+        self.manager.resume_saved_controls()
+        self.assertFalse(self.manager.automatic_enabled)
+        self.assertFalse(self.manager.top_up_enabled)
+
+    async def test_saved_on_does_not_bypass_uncertain_command(self):
+        self.manager.start_automatic()
+        self.restart()
+        self.native._store.value = {'battery': 'battery', 'setting': Setting.DISCHARGE_W}
+        await self.native.async_load()
+        self.manager.resume_saved_controls()
+        self.assertTrue(self.manager.automatic_enabled)
+        self.assertFalse(self.manager.discharge_managed)
+        self.adapter.write.assert_not_called()
+
+    def test_top_up_resume_waits_for_readiness(self):
+        self.manager.set_top_up(True)
+        self.restart()
+        self.top_up.enable.side_effect = HomeAssistantError('Waiting for RS485 readings')
+        self.manager.resume_saved_controls()
+        self.assertTrue(self.manager.top_up_enabled)
+        self.assertFalse(self.top_up.enabled)
+        self.assertIn('RS485 readings', self.top_up.status)
+        self.top_up.enable.side_effect = lambda **kwargs: setattr(self.top_up, 'enabled', True)
+        self.manager.resume_saved_controls()
+        self.assertTrue(self.top_up.enabled)
 
     def test_construction_never_restores_authority(self):
         self.assertFalse(self.manager.discharge_managed)
@@ -202,6 +282,7 @@ class BatteryControlManagerTests(unittest.IsolatedAsyncioTestCase):
 
     def test_owner_discharge_prevents_disabling_winter_reserve(self):
         self.manager.start_automatic()
+        self.update.reset_mock()
         with self.assertRaisesRegex(HomeAssistantError, 'requires the winter reserve'):
             self.manager.set_discharge_preference('winter_preservation', False)
         with self.assertRaisesRegex(ValueError, 'Unknown battery preference'):

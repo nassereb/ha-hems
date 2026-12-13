@@ -15,6 +15,7 @@ MAX_TOP_UP_POWER_W = 2500
 TOP_UP_TARGET = "top_up_target_soc"
 DEFAULT_TOP_UP_TARGET_SOC = 40
 AUTOMATIC_MANAGEMENT = "automatic_management"
+OFF_PEAK_TOP_UP = "off_peak_top_up"
 CAPACITY_PROTECTION = "capacity_protection"
 WINTER_PRESERVATION = "winter_preservation"
 

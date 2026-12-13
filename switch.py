@@ -52,7 +52,7 @@ class HouseholdSwitch(CoordinatorEntity[HemsCoordinator], SwitchEntity):
     @property
     def is_on(self) -> bool:
         if self._key == AUTOMATIC_MANAGEMENT:
-            return self.coordinator.battery_control.discharge_managed
+            return self.coordinator.battery_control.automatic_enabled
         return self.coordinator.config_entry.options.get(self._key, True)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
@@ -73,7 +73,7 @@ class HouseholdSwitch(CoordinatorEntity[HemsCoordinator], SwitchEntity):
 
 
 class OffPeakTopUpSwitch(CoordinatorEntity[HemsCoordinator], SwitchEntity):
-    """Optional session-only charge authority; never restored at startup."""
+    """Persist the operator's top-up choice across restarts and reloads."""
 
     _attr_has_entity_name = True
     _attr_name = "Off-peak battery top-up"
@@ -88,7 +88,7 @@ class OffPeakTopUpSwitch(CoordinatorEntity[HemsCoordinator], SwitchEntity):
 
     @property
     def is_on(self) -> bool:
-        return self.coordinator.top_up.enabled
+        return self.coordinator.battery_control.top_up_enabled
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -99,16 +99,16 @@ class OffPeakTopUpSwitch(CoordinatorEntity[HemsCoordinator], SwitchEntity):
             "target_charge_pct": top_up.target_soc,
             "configured_charge_power_w": top_up.configured_charge_w,
             "active_charge_power_w": top_up.charge_w if top_up.engaged else None,
-            "resets_on_restart": True,
+            "resets_on_restart": False,
         }
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         await async_require_admin(self.hass, self._context)
-        self.coordinator.top_up.enable()
+        self.coordinator.battery_control.set_top_up(True)
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        self.coordinator.top_up.disable()
+        self.coordinator.battery_control.set_top_up(False)
         self.async_write_ha_state()
 
 

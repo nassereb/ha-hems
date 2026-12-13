@@ -1,4 +1,4 @@
-"""Home Energy Management System, disarmed on every setup."""
+"""Home Energy Management System with persistent household control preferences."""
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
@@ -14,7 +14,7 @@ PLATFORMS = (Platform.SENSOR, Platform.NUMBER, Platform.SWITCH, Platform.BUTTON)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: HemsConfigEntry) -> None:
-    """Set up observations; no native controls are restored."""
+    """Set up observations and resume saved household controls when ready."""
     remove_retired_sources(hass, entry)
     coordinator = HemsCoordinator(hass, entry)
     entry.runtime_data = coordinator

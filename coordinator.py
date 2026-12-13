@@ -244,6 +244,8 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
             self._storage_snapshot = record
             self._storage_dirty = True
             self._ownership.async_delay_save(lambda: record, 10)
+        if not self._stopped:
+            self.battery_control.resume_saved_controls()
         live = self.live.observe(
             self._prepare_live_frame(snapshot, assessment) if self.native.active else None,
             self.native, self.top_up,
