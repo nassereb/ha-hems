@@ -5,7 +5,6 @@ from typing import TYPE_CHECKING
 
 from .models.battery import Battery
 from .models.appliances import Load
-from .const import MODE
 from .models.readings import Reading
 
 if TYPE_CHECKING:
@@ -67,7 +66,6 @@ def summary(coordinator: HemsCoordinator) -> dict:
     }
     ready_batteries = sum(map(battery_available, state.fleet))
     return {
-        "operating_mode": "native_supervision" if state.live.armed else MODE,
         "live_readiness": "armed" if state.live.armed else "blocked",
         "capacity_risk": state.capacity.risk.value,
         "battery_strategy": coordinator.battery_control.battery_strategy_state,

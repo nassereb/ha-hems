@@ -20,7 +20,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from . import HemsConfigEntry
 from .models.battery import Setting, Strategy, WorkMode
 from .planning.capacity import CapacityAssessment, EnergySource, Risk
-from .const import DOMAIN, MODE
+from .const import DOMAIN
 from .coordinator import HemsCoordinator
 from .models.state import HemsState
 from .diagnostics import readback, summary
@@ -90,13 +90,6 @@ OPTIONAL_DIAGNOSTICS = frozenset({
 
 
 SENSORS = (
-    HemsSensorDescription(
-        key="mode",
-        translation_key="mode",
-        device_class=SensorDeviceClass.ENUM,
-        options=["monitoring", "native_supervision"],
-        value=lambda s: "native_supervision" if s.live.armed else MODE,
-    ),
     HemsSensorDescription(
         key="battery_management",
         translation_key="battery_management",

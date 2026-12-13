@@ -174,13 +174,6 @@
       "battery_management": {
         "name": "Battery management"
       },
-      "mode": {
-        "name": "Operating mode",
-        "state": {
-          "native_supervision": "Native supervision",
-          "monitoring": "Monitoring"
-        }
-      },
       "meter_status": {
         "name": "Meter status",
         "state": {

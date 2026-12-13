@@ -13,6 +13,11 @@ The **Battery strategy** sensor is enabled by default. Its unique ID ends in
 Delete obsolete entities manually from Home Assistant's entity registry and update
 dashboards or automations that referenced them.
 
+Release **0.7.17** removes the redundant **Operating mode** sensor. Use **Battery
+strategy** for the current decision and **Battery management** for its explanation.
+Delete the old entity from Home Assistant's registry if it remains after updating;
+its unique ID ends in `_mode`. Update any dashboard or template references to it.
+
 | Strategy | Raw sensor state | Meaning |
 | --- | --- | --- |
 | Native self consumption | `self_consumption` | Allow battery support for sustained household demand. |
@@ -114,7 +119,7 @@ the editable quarter-hour import target instead. Upgrading removes these five
 retired HEMS entities; update any dashboards or automations that referenced them.
 Their original meter inputs and the target setting remain available.
 
-HEMS enables the main operating status, power, battery charge, capacity risk,
+HEMS enables battery strategy, battery management, power, battery charge, capacity risk,
 forecast, and required reduction sensors by default. Detailed calculations and
 intermediate quarter-hour calculations are optional
 diagnostics, disabled by default for new entities. Enable any you need from
@@ -499,7 +504,7 @@ push, and run the workflow again. Existing releases are left unchanged; rerunnin
 the same version does not replace its files. Normal pushes to `main` only validate
 the code and do not publish a release.
 
-Alternatively, push a version tag such as `0.7.16` on the version-bump commit.
+Alternatively, push a version tag such as `0.7.17` on the version-bump commit.
 The tag must match `manifest.json` exactly, without a `v` prefix. The workflow
 tests that tagged code and publishes its release automatically.
 
@@ -511,7 +516,7 @@ organization settings. Actions are pinned to specific commits.
 To validate the package locally:
 
 ```sh
-python scripts/package_release.py --tag 0.7.16
+python scripts/package_release.py --tag 0.7.17
 ```
 
 The result is `dist/hems.zip`. That generated directory is ignored by Git.
