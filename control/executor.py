@@ -217,6 +217,7 @@ class Pending:
     signature: tuple
     entity: str
     clock: datetime
+    external_version: int = 0
 
 
 class NativeExecutor:
@@ -230,12 +231,15 @@ class NativeExecutor:
         frame: Callable[[datetime], FleetSnapshot],
         candidate: Callable[[FleetSnapshot], Candidate | None],
         changed: Callable[[], None],
+        *,
+        automatic_management: Callable[[], bool] = lambda: False,
     ) -> None:
         self._hass = hass
         self._adapter = adapter
         self._frame = frame
         self._candidate = candidate
         self._changed = changed
+        self._automatic_management = automatic_management
         self._store = Store[dict[str, Any]](
             hass, 1, f"hems.{entry_id}.native_pending", atomic_writes=True
         )
@@ -245,6 +249,7 @@ class NativeExecutor:
         self.status: dict[str, str] = {}
         self.last_confirmed: dict[str, dict] = {}
         self._expected: dict[str, tuple] = {}
+        self._external_versions: dict[str, int] = {}
         self._pending: Pending | None = None
         self._journal: dict | None = None
         self._task: asyncio.Task | None = None
@@ -323,8 +328,9 @@ class NativeExecutor:
                 "Return requires idle Manual with both verified native caps at zero"
             )
         if key in self.armed and _signature(unit) != self._expected.get(key):
-            self.disarm(key, reason="external_change_disarmed")
-            raise HomeAssistantError("The native baseline changed; inspect it before re-arming")
+            if not self._automatic_management():
+                self.disarm(key, reason="external_change_disarmed")
+                raise HomeAssistantError("The native baseline changed; inspect it before re-arming")
         required = {
             Control.DISCHARGE: (Setting.DISCHARGE_W,),
             Control.CAPACITY: (Setting.DISCHARGE_W,),
@@ -397,7 +403,14 @@ class NativeExecutor:
             )
         )
         if not own:
-            self.disarm(key, reason="external_change_disarmed")
+            if self._automatic_management():
+                self._external_versions[key] = self._external_versions.get(key, 0) + 1
+                self.status[key] = "reconciling_settings"
+                if change.setting is Setting.DISCHARGE_W:
+                    self.owned_stops.pop(key, None)
+                    self.owned_capacity.discard(key)
+            else:
+                self.disarm(key, reason="external_change_disarmed")
         return bool(
             own and (context.id == self._context.id or context.parent_id == self._context.id)
         )
@@ -436,9 +449,18 @@ class NativeExecutor:
                 or b.mode is None
                 or (b.max_charge_w is None or b.max_discharge_w is None)
             ):
-                self.disarm(b.key, reason="native_telemetry_lost_disarmed")
+                if self._automatic_management():
+                    self.status[b.key] = "waiting_for_readings"
+                else:
+                    self.disarm(b.key, reason="native_telemetry_lost_disarmed")
             elif _signature(b) != expected:
-                self.disarm(b.key, reason="external_change_disarmed")
+                if self._automatic_management():
+                    self._expected[b.key] = _signature(b)
+                    self.status[b.key] = "reconciling_settings"
+                else:
+                    self.disarm(b.key, reason="external_change_disarmed")
+            elif self.status.get(b.key) == "waiting_for_readings":
+                self.status[b.key] = "armed"
         if not self.active or (candidate := self._candidate(s)) is None:
             return
         p, scope = candidate
@@ -454,7 +476,8 @@ class NativeExecutor:
         target = self._adapter.target(p)
         if before is None or target is None or before == p.value:
             return
-        self._pending = Pending(p, scope, before, _signature(unit), target, s.now)
+        self._pending = Pending(p, scope, before, _signature(unit), target, s.now,
+                                self._external_versions.get(p.battery, 0))
         self._task = self._hass.async_create_background_task(
             self._execute(self._pending), "HEMS native Marstek command"
         )
@@ -493,7 +516,12 @@ class NativeExecutor:
                 self._journal = None
                 self._settle_until = now + _DWELL
                 if self._still_armed(pending):
-                    self.disarm(key, reason="precondition_changed_disarmed")
+                    if self._automatic_management():
+                        if unit is not None:
+                            self._expected[key] = _signature(unit)
+                        self.status[key] = "reconciling_settings"
+                    else:
+                        self.disarm(key, reason="precondition_changed_disarmed")
                 return
             self.status[key] = "awaiting_readback"
             self._context = Context()
@@ -517,12 +545,31 @@ class NativeExecutor:
                         raise HomeAssistantError("Native readback lost")
                     expected = list(pending.signature)
                     expected[list(_ATTR).index(p.setting)] = p.value
-                    if _signature(unit) not in (pending.signature, tuple(expected)):
+                    signature = _signature(unit)
+                    changed = any(
+                        signature[i] != value for i, value in enumerate(pending.signature)
+                        if i != list(_ATTR).index(p.setting)
+                    )
+                    if signature not in (pending.signature, tuple(expected)) and not self._automatic_management():
                         raise HomeAssistantError("Another native setting changed during write")
                     if read.reported_at > after + _DRIVER_ECHO:
+                        external_edit = self._external_versions.get(key, 0) > pending.external_version
+                        if self._automatic_management() and (changed or external_edit):
+                            # The write completed and fresh telemetry establishes the new
+                            # baseline. Replan instead of replaying the obsolete request.
+                            if unit.ac.reported_at > after + _DRIVER_ECHO:
+                                await self._save_verified({})
+                                self._journal = None
+                                self._expected[key] = _signature(unit)
+                                self.status[key] = "reconciling_settings"
+                                self.owned_stops.pop(key, None)
+                                self.owned_capacity.discard(key)
+                                return
+                            await asyncio.sleep(0.5)
+                            continue
                         if read.value != p.value:
                             raise HomeAssistantError("Settled device readback disagrees")
-                        if self._confirmed_power(p, unit, after):
+                        elif signature == tuple(expected) and self._confirmed_power(p, unit, after):
                             break
                     await asyncio.sleep(0.5)
             await self._save_verified({})

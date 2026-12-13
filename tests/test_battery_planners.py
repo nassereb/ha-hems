@@ -11,6 +11,10 @@ from hems.models.readings import Reading
 from hems.planning.capacity import Risk
 from hems.planning.live_battery import LiveBatteryPlanner
 from hems.settings import BatteryPolicy, UnitCaps, update_number
+from hems.control.permissions import Control
+from hems.control.safety import live_stage
+from hems.models.battery import Proposal, Setting
+from test_pipelines import PROOF, ARMED
 
 
 PLANNERS = (LiveBatteryPlanner,)
@@ -80,6 +84,36 @@ class BatteryPlannerTests(unittest.TestCase):
                 self.assertEqual(planner.observe(duplicate).strategy, Strategy.PRESERVE)
                 self.assertEqual(planner.observe(fresh(frame, duplicate.now)).strategy,
                                  Strategy.SELF_CONSUMPTION)
+
+    def test_ordinary_discharge_moves_from_25_percent_to_higher_charge_battery(self):
+        low = replace(UNIT, key='low', soc=25, max_discharge_w=800,
+                      ac=Reading(800, NOW))
+        high = replace(UNIT, key='high', soc=49)
+        other = replace(UNIT, key='other', soc=48)
+        frame = replace(FRAME, batteries=(low, high, other),
+                        grid=Reading(0, NOW), capacity_risk=Risk.WITHIN_TARGET)
+        planner = self.planner(LiveBatteryPlanner)
+        planner.winter_preservation = False
+        for seconds in (0, 10, 20):
+            frame = fresh(frame, NOW + timedelta(seconds=seconds))
+            plan = planner.observe(frame)
+        self.assertEqual(plan.strategy, Strategy.SELF_CONSUMPTION)
+        self.assertEqual({t.key: t.discharge_w for t in plan.targets},
+                         {'low': 0, 'high': 800, 'other': 0})
+        permissions = {b.key: PROOF for b in frame.batteries}
+        armed = {b.key: ARMED['battery'] for b in frame.batteries}
+        self.assertEqual(
+            live_stage(frame, plan.targets, permissions, armed, {}, set(),
+                       ordinary_reserve=20),
+            (Proposal('low', Setting.DISCHARGE_W, 0), Control.DISCHARGE))
+        # Only permit the replacement after the old cap and measured flow clear.
+        frame = replace(frame, grid=Reading(800, frame.now), batteries=(
+            replace(frame.batteries[0], max_discharge_w=0,
+                    ac=Reading(0, frame.now)), *frame.batteries[1:]))
+        self.assertEqual(
+            live_stage(frame, plan.targets, permissions, armed, {}, set(),
+                       ordinary_reserve=20),
+            (Proposal('high', Setting.DISCHARGE_W, 800), Control.DISCHARGE))
 
     def test_ordinary_discharge_stops_after_low_demand_hold(self):
         high = replace(FRAME, capacity_risk=Risk.WITHIN_TARGET, grid=Reading(2778, NOW))

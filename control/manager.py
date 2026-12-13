@@ -67,7 +67,7 @@ class BatteryControlManager:
 
     @property
     def automatic_enabled(self) -> bool:
-        return self._resume_automatic or self.discharge_managed
+        return bool(self._entry.options.get(AUTOMATIC_MANAGEMENT, False) or self._resume_automatic)
 
     @property
     def top_up_enabled(self) -> bool:
@@ -83,15 +83,12 @@ class BatteryControlManager:
         self._refresh()
 
     def resume_saved_controls(self) -> None:
-        """Retry startup readiness only; never automatically rearm a running fault."""
-        if self._resume_automatic:
+        """Keep approved batteries managed while the household control is enabled."""
+        if self.automatic_enabled and not self._native.busy:
             try:
                 self.start_automatic()
             except HomeAssistantError:
                 pass  # The next observation retries without bypassing arming checks.
-        elif not self.discharge_managed and self._entry.options.get(AUTOMATIC_MANAGEMENT):
-            # A manual override or runtime fault must remain off after restart too.
-            self._save_enabled(AUTOMATIC_MANAGEMENT, False)
         if self._resume_top_up:
             try:
                 self._top_up.enable(restoring=True)
@@ -139,6 +136,8 @@ class BatteryControlManager:
         await self._native.async_acknowledge(key)
 
     def disarm_for_policy_change(self, options: Mapping[str, Any]) -> None:
+        if self.automatic_enabled:
+            return  # The fresh planner and executor precheck apply the new policy.
         if self._native.active and any(
             options.get(key) != self._entry.options.get(key)
             for key in options.keys() | self._entry.options.keys()
@@ -208,10 +207,6 @@ class BatteryControlManager:
 
     def start_automatic(self) -> None:
         """Arm approved cap control only. Never take over a manual unit."""
-        if self.discharge_managed:
-            self._resume_automatic = False
-            self._save_enabled(AUTOMATIC_MANAGEMENT, True)
-            return
         eligible = [
             key for key, proof in self.permissions.items() if proof.allows(Control.DISCHARGE)
         ]
@@ -224,8 +219,10 @@ class BatteryControlManager:
         failure = None
         for key in eligible:
             try:
-                self.arm_native(key, Control.DISCHARGE)
-                if self.permissions[key].allows(Control.CAPACITY):
+                if Control.DISCHARGE not in self.armed.get(key, ()):
+                    self.arm_native(key, Control.DISCHARGE)
+                if (self.permissions[key].allows(Control.CAPACITY)
+                        and Control.CAPACITY not in self.armed.get(key, ())):
                     self.arm_native(key, Control.CAPACITY)
             except HomeAssistantError as err:
                 # Another approved unit may be available; don't undo one that can already run.
@@ -325,6 +322,8 @@ class BatteryControlManager:
         """Explain management authority separately from measured battery operation."""
         status = self.status.get(key, "")
         scopes = self.armed.get(key, ())
+        if status == "waiting_for_readings":
+            return "Managed by HEMS · waiting for readings"
         if status == "external_change_disarmed":
             return "Manual override · HEMS paused"
         if "reconciliation_required" in status:

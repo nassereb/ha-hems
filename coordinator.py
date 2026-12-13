@@ -23,6 +23,7 @@ from .models.battery import (
 from .planning.capacity import CapacityAssessment, CapacityEngine, Risk
 from .const import (
     CAPACITY_TARGET,
+    AUTOMATIC_MANAGEMENT,
     DEFAULT_CAPACITY_TARGET_W,
     DOMAIN,
     RECONCILE_INTERVAL,
@@ -72,6 +73,7 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
             self._live_frame,
             self._native_candidate,
             self._queue_refresh,
+            automatic_management=lambda: self.config_entry.options.get(AUTOMATIC_MANAGEMENT, False),
         )
         self.top_up = OffPeakTopUp(
             hass, self.telemetry.marstek, adapter, local_tz, self._queue_refresh,

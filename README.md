@@ -13,6 +13,11 @@ The **Battery strategy** sensor is enabled by default. Its unique ID ends in
 Delete obsolete entities manually from Home Assistant's entity registry and update
 dashboards or automations that referenced them.
 
+Release **0.7.18** keeps automatic battery management enabled after external
+battery setting edits and temporary reading loss. Approved batteries are retried
+when they become available, and HEMS re-evaluates changed settings before issuing
+its next command. Unconfirmed commands still require reconciliation.
+
 Release **0.7.17** removes the redundant **Operating mode** sensor. Use **Battery
 strategy** for the current decision and **Battery management** for its explanation.
 Delete the old entity from Home Assistant's registry if it remains after updating;
@@ -184,8 +189,11 @@ that limit; measured power tells you how much the battery is actually supplying.
 
 The executor records an intended command before sending it, rechecks conditions,
 and waits for fresh readback. An uncertain command requires reconciliation; it
-is not blindly retried or rolled back. An external battery setting change can
-disarm HEMS so it does not keep competing with a manual override.
+is not blindly retried or rolled back. While **Automatic management** is on,
+external battery setting changes keep HEMS enabled. HEMS reads the new settings
+and re-evaluates its plan, correcting managed limits as needed. Turn Automatic
+management off before taking manual control. Advanced per-battery controls used
+on their own still pause after an external setting change.
 
 #### Example: a large appliance starts
 
@@ -244,8 +252,11 @@ and acknowledgement before automatic management can resume.
 
 Turning a switch off cancels its pending resume. **Stop HEMS** saves both off.
 Changing the meter or battery fleet clears these saved choices. Advanced
-per-battery capability switches remain session-only. Runtime faults and manual
-overrides still pause control; startup restoration does not repeatedly rearm it.
+per-battery capability switches remain session-only. While Automatic management
+is on, HEMS retries approved batteries that were temporarily unavailable and
+waits for missing readings to return. Native mode and power checks still apply;
+an external edit does not grant additional control capabilities. Unconfirmed
+commands still require reconciliation before writes can resume.
 
 Stopping HEMS relinquishes its authority. It is not a physical battery shutdown
 and does not promise to undo every previously confirmed native setting.
