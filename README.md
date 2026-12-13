@@ -1,41 +1,36 @@
-# HEMS - understand your energy, preview decisions, control batteries
+# HEMS - monitor energy and control batteries
 
-HEMS (Home Energy Management System) is a Home Assistant custom integration.
-It watches household electricity use and can adjust Marstek battery settings to
-help supply the home and reduce quarter-hour grid import peaks.
+HEMS reads household energy measurements and can control approved Marstek battery
+settings. Enable **Automatic management** to allow battery discharge and peak
+protection after the configured checks pass. Off-peak top-up has its own switch.
 
-**Start here:** HEMS has three operating phases: **monitor**, **simulate**, and
-**control**. Monitoring and simulation run automatically. Real battery control
-requires you to enable it and the batteries to pass the configured checks.
+**Battery strategy** shows the current real controller decision. **Battery
+management** explains what it is doing or waiting for. Measured battery power
+shows the physical result. Appliances provide optional measurements.
 
-Read [the three phases](#the-three-phases) first. Then use
-[everyday controls](#everyday-controls), [setup and updates](#setup-and-updates),
-or [the developer code map](#for-developers-where-to-start-reading) as needed.
+The **Battery strategy** sensor is enabled by default. Its unique ID ends in
+`_live_battery_strategy`; the default entity name ends in `_battery_strategy`.
+Delete obsolete entities manually from Home Assistant's entity registry and update
+dashboards or automations that referenced them.
 
-## The three phases
+| Strategy | Meaning |
+| --- | --- |
+| Native self consumption | Allow battery support for sustained household demand. |
+| Preserve charge | Retain energy or wait for sustained demand. |
+| Solar capture | Leave solar charging to the native battery controller, within approved limits. |
+| Capacity protection | Plan battery support to reduce quarter-hour import. |
+| Off-peak top-up | The top-up controller is charging. |
+| Releasing top-up control | The top-up controller is handing back control. |
+| Waiting | A controller is preparing or waiting for readings. |
+| Inactive | HEMS has no active battery control authority. |
+| Not configured / Degraded | Configuration or usable readings are missing. |
 
-These are three jobs running alongside each other, not three steps you must
-complete in order. Simulation continues while real control is enabled.
+The strategy is a controller decision, not proof of delivered power. Its attributes
+include the decision reason, top-up status, live planned targets, blockers, and
+actual battery readbacks. Top-up ownership takes priority over discharge strategy.
 
-| Phase | Question it answers | What you get | Changes equipment? |
-| --- | --- | --- | --- |
-| 1. Monitor | What is happening in the house? | Measurements and peak forecasts | No |
-| 2. Simulate | What would the modeled policy propose? | Proposed actions and reasons they are blocked | No |
-| 3. Control | What battery change is allowed now? | Approved setting changes with confirmation | Yes, when enabled |
+## Monitor: understand what is happening
 
-```mermaid
-flowchart TD
-    Home["Meter, batteries, solar and appliances"] --> Read["HEMS reads measurements"]
-    Read --> Monitor["1. MONITOR<br/>Show measurements and peak risk"]
-    Read --> Simulate["2. SIMULATE<br/>Show hypothetical actions"]
-    Read --> Control["3. CONTROL<br/>Adjust approved battery settings"]
-    Control --> Battery["Marstek batteries"]
-```
-
-Only the control branch sends commands. The simulation branch is not an approval
-step for real commands.
-
-### 1. Monitor: understand what is happening
 
 HEMS reads entities already available in Home Assistant:
 
@@ -64,7 +59,7 @@ retired HEMS entities; update any dashboards or automations that referenced them
 Their original meter inputs and the target setting remain available.
 
 HEMS enables the main operating status, power, battery charge, capacity risk,
-forecast, and required reduction sensors by default. Simulation details and
+forecast, and required reduction sensors by default. Detailed calculations and
 intermediate quarter-hour calculations are optional
 diagnostics, disabled by default for new entities. Enable any you need from
 **Settings → Devices & services → HEMS → Entities**.
@@ -76,7 +71,7 @@ so disable unwanted HEMS diagnostics there once.
 
 The **Quarter-hour import target** tells HEMS the average grid import you want
 to stay below during each fixed 15-minute period, such as 12:00-12:15. The
-default is **2,500 W**. This setting is used by both simulation and live peak
+default is **2,500 W**. This setting is used by live peak
 protection.
 
 For example, during 12:00-12:15:
@@ -102,25 +97,7 @@ above the target, approved battery support can help bring it down.
 
 A forecast is an estimate, not a guarantee that batteries can meet the target.
 
-### 2. Simulate: preview a possible plan
-
-Simulation calculates hypothetical battery and appliance interventions. It shows
-what the modeled policy proposes and what prevents a proposal from proceeding.
-It can propose pausing a washer, or display consumption notices for the washer,
-dishwasher, and dryer. **HEMS currently does not execute appliance pause/resume commands.**
-
-Simulation is useful for understanding and evaluating the policy. It is not an
-exact replay of live control: their charging ceilings and battery allocation
-preferences differ. Both use total household demand to plan battery support.
-Optional appliance measurements are for monitoring and simulated load interventions.
-
-`SimulationMonitor` collects five-minute summaries of measurements, forecasts,
-risks, blockers, and hypothetical proposals. The **Simulation sample** sensor
-exposes the latest completed summary. Recorder can retain its history if your
-Recorder configuration includes that entity. The first summary appears after a
-five-minute window completes; unfinished summaries are held in memory.
-
-### 3. Control: make an approved battery change
+## Control: make an approved battery change
 
 When **Automatic management** is enabled, HEMS arms eligible battery discharge
 control and peak protection where approved. It can allow batteries to support
@@ -204,8 +181,7 @@ The 550 W / 450 W examples use the default 500 W threshold and 50 W buffer.
 | **Capacity protection** | Allows armed, approved batteries to help limit quarter-hour import. Turning it off keeps monitoring running. |
 | **Winter energy preservation** | Uses the time-based reserve for ordinary discharge. Some owner-approved configurations require it to stay enabled. |
 | **Off-peak battery top-up** | Separately enables overnight/weekend charging, subject to its own checks. |
-| **Show simulation notices** | Shows or hides proposed notices; it does not enable appliance control. |
-| **Stop HEMS** | Disarms native controls and disables/releases HEMS top-up. Monitoring and simulation continue. |
+| **Stop HEMS** | Disarms native controls and disables/releases HEMS top-up. Monitoring continues. |
 
 Advanced per-battery switches arm individual capabilities: discharge, solar
 charge limits, return to Self Consumption mode, reserve, and capacity protection.
@@ -231,7 +207,7 @@ and does not promise to undo every previously confirmed native setting.
 ### Set the ordinary discharge threshold
 
 Open the **HEMS device > Configuration** and adjust **Ordinary discharge threshold**.
-It applies to both live control and simulation and is saved across restarts.
+It applies to live control and is saved across restarts.
 
 For example, with a **1,000 W** threshold and **50 W** buffer:
 
@@ -264,7 +240,7 @@ cutoff register value.
 
 ### Optional off-peak top-up
 
-Top-up is a separate real charging process, not the simulated grid-charge plan.
+Top-up is a separate charging controller with its own switch and checks.
 Its current rules are:
 
 - Weekdays: **22:00-07:00**; weekends: all day, using Home Assistant's local time.
@@ -299,8 +275,6 @@ controller and releases control if the battery is already at or above the new
 target. Raising it leaves the current five-point step unchanged and allows later
 steps toward the higher target. Native battery cutoffs are not raised by this
 setting. Changing the target does not enable top-up or disarm ordinary discharge.
-The separate **Grid charging SOC target** setting belongs to the modeled charging
-policy; it does not change this top-up target.
 Live discharge commands wait while HEMS top-up owns battery control or is
 releasing it.
 
@@ -310,14 +284,12 @@ Start with these entities; the display language and any custom names may differ.
 
 | Entity | Use it to answer |
 | --- | --- |
+| **Battery strategy** | What has the real controller decided? |
 | **Battery management** | What is real control doing or waiting for? |
 | **Capacity risk** | Is this quarter forecast to exceed the target? |
 | **Predicted final quarter average** | What average import is currently forecast? |
 | **Grid import power / Grid export power** | What is happening at the meter now? |
 | **Battery discharging power / Battery charging power** | Are the batteries actually supplying or absorbing power? |
-| **Battery strategy (simulation)** | What strategy does the hypothetical battery model choose? |
-| **Load coordination (simulation)** | What hypothetical appliance intervention comes next? |
-| **Simulation sample** | What happened during the last completed five-minute window? |
 
 **A proposed action, a confirmed setting, and measured power are different things.**
 For example, a confirmed discharge cap without measured discharge means the
@@ -403,7 +375,6 @@ does not require deleting its saved configuration or adding it again.
 | Check battery settings before restarting HEMS | A command is uncertain. Check native settings/readback, then acknowledge the affected battery. |
 | Peak support cap confirmed, no discharge measured | The cap is accepted; check actual battery power and native operating conditions. |
 | Top-up waiting | Check its time window, fleet state, control entities, and available import headroom. |
-| Simulation proposes a washer pause but nothing pauses | Expected: appliance commands are not implemented. |
 
 ## For developers: where to start reading
 
@@ -413,14 +384,12 @@ Follow this path first:
 HemsCoordinator.refresh_snapshot()
   -> HemsTelemetry.read(now)             Collect one TelemetrySnapshot
   -> CapacityEngine.observe()            Forecast the quarter
-  -> SimulationPipeline.observe()        Produce SimulationResult
   -> LiveControlPipeline.observe()       Produce LiveControlResult, when armed
   -> OffPeakTopUp.observe()               Assess separate charging process
-  -> SimulationMonitor.observe()         Collect diagnostic evidence
   -> Publish HemsState                   Update Home Assistant entities
 ```
 
-Both planners use the same collected inputs during an evaluation. Before a native
+Control uses the collected inputs during an evaluation. Before a native
 write, `NativeExecutor` calls `HemsCoordinator._live_frame()` to collect **new**
 readings, then rechecks the allowed change. It does not trust a cached dashboard
 snapshot as authority to write.
@@ -431,23 +400,17 @@ snapshot as authority to write.
 | [telemetry/collector.py](telemetry/collector.py) | `HemsTelemetry`: one collection entry point. |
 | [telemetry/meter.py](telemetry/meter.py), [telemetry/marstek.py](telemetry/marstek.py), [telemetry/loads.py](telemetry/loads.py) | Read and normalize the respective sources. |
 | [planning/capacity.py](planning/capacity.py) | `CapacityEngine`: import budget and forecast. |
-| [planning/simulation.py](planning/simulation.py) | `SimulationPipeline`: hypothetical battery/appliance coordination. |
-| [planning/simulation_battery.py](planning/simulation_battery.py) | `SimulationBatteryPlanner`: simulation-specific battery rules. |
 | [planning/live_battery.py](planning/live_battery.py) | `LiveBatteryPlanner`: live-specific battery rules. |
 | [planning/battery.py](planning/battery.py) | Shared battery reserve, demand, dwell, and allocation calculations. |
-| [planning/appliances.py](planning/appliances.py) | `ApplianceSupervisor`: simulated intervention and recovery state. |
 | [control/manager.py](control/manager.py) | `BatteryControlManager`: operator actions, permission loading, and status. |
 | `control/permissions.py`, `control/safety.py` | Control permissions and safety gates. `live_stage()` selects one allowed native change. |
 | [control/executor.py](control/executor.py) | `NativeExecutor`: serialized writes and confirmation; `MarstekServiceAdapter`: HA service translation. |
 | [control/top_up.py](control/top_up.py) | `OffPeakTopUp`: separate charging ownership and recovery. |
-| [models/telemetry.py](models/telemetry.py), [models/state.py](models/state.py) | Input snapshot and published simulation/live results. Other `models/` files define shared data. |
-| [monitoring.py](monitoring.py), [diagnostics.py](diagnostics.py) | Historical simulation summaries and diagnostic explanations. |
+| [models/telemetry.py](models/telemetry.py), [models/state.py](models/state.py) | Input snapshot and published live results. Other `models/` files define shared data. |
 | `sensor.py`, `number.py`, `switch.py`, `button.py` | Home Assistant entity presentation and operator controls. |
 | `__init__.py`, `manifest.json`, `config_flow.py` | Integration loading, metadata, setup, and options. |
 
-In `HemsState`, use `state.simulation` for hypothetical decisions and `state.live`
-for live planning and authority. Actual measurements remain separate. A
-`BatteryPlan` contains intent; it is not proof of an executed command.
+In `HemsState`, `state.live` contains the real planner result and control authority.
 
 ### Run the tests
 
@@ -459,7 +422,7 @@ python -B -m unittest discover -s tests -v
 
 Tests cover the planners, appliance-independent battery decisions, reserves, permissions, manual overrides,
 restart reconciliation, Stop HEMS, telemetry normalization/freshness, coordinator
-wiring, and simulation summaries. Home Assistant services, storage, and selected
+wiring, and real control diagnostics. Home Assistant services, storage, and selected
 framework boundaries are stubbed; the tested policy, telemetry, manager, and
 executor code is real.
 
@@ -478,7 +441,7 @@ To publish the first release:
 2. Open **Actions > Validate and release HEMS > Run workflow**.
 3. Select **main** and run it.
 4. Wait for validation and publishing to finish. The workflow creates the tag and
-   GitHub release using the version in `manifest.json` (currently `0.7.12`), attaches
+   GitHub release using the version in `manifest.json`, attaches
    `hems.zip`, and generates release notes. Review those notes for onboarding or
    migration instructions before asking others to install.
 
@@ -487,7 +450,7 @@ push, and run the workflow again. Existing releases are left unchanged; rerunnin
 the same version does not replace its files. Normal pushes to `main` only validate
 the code and do not publish a release.
 
-Alternatively, push a version tag such as `0.7.13` on the version-bump commit.
+Alternatively, push a version tag such as `0.7.16` on the version-bump commit.
 The tag must match `manifest.json` exactly, without a `v` prefix. The workflow
 tests that tagged code and publishes its release automatically.
 
@@ -499,7 +462,7 @@ organization settings. Actions are pinned to specific commits.
 To validate the package locally:
 
 ```sh
-python scripts/package_release.py --tag 0.7.12
+python scripts/package_release.py --tag 0.7.16
 ```
 
 The result is `dist/hems.zip`. That generated directory is ignored by Git.

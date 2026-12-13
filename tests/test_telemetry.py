@@ -1,7 +1,6 @@
 """Read-boundary and coordinator wiring tests with real telemetry adapters."""
 
 import support  # noqa: F401
-import asyncio
 from dataclasses import FrozenInstanceError, asdict
 from datetime import timedelta
 from types import SimpleNamespace
@@ -175,7 +174,7 @@ class TelemetryTests(unittest.TestCase):
             entry.options = options
             return True
         self.hass.config_entries = SimpleNamespace(async_update_entry=Mock(side_effect=save))
-        coordinator.update_simulation_options({
+        coordinator.update_options({
             **OPTIONS, 'top_up_charge_power_w': 500, 'top_up_target_soc': 75})
         self.assertEqual(coordinator.config_entry.options['top_up_charge_power_w'], 500)
         self.assertEqual(coordinator.top_up.configured_charge_w, 500)
@@ -185,16 +184,13 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(reloaded.top_up.target_soc, 75)
         self.assertFalse(reloaded.top_up.enabled)
 
-    def test_refresh_collects_once_and_shares_values_with_simulation_and_live(self):
+    def test_refresh_collects_once_for_live_control(self):
         coordinator = self.coordinator()
         coordinator.native.armed = {'battery': frozenset()}
         coordinator.native.observe = Mock()
         with patch.object(coordinator.telemetry, 'read', wraps=coordinator.telemetry.read) as read:
-            with patch.object(coordinator.simulation, 'observe', wraps=coordinator.simulation.observe) as sim:
-                coordinator.refresh_snapshot()
+            coordinator.refresh_snapshot()
         read.assert_called_once_with(NOW)
-        self.assertIs(coordinator.data.meter, sim.call_args.kwargs['meter'])
-        self.assertIs(coordinator.data.fleet, sim.call_args.kwargs['fleet'])
         frame = coordinator.native.observe.call_args.args[0]
         self.assertIs(frame.grid, coordinator.data.meter.power)
         self.assertEqual(frame.now, coordinator.data.evaluated_at)
@@ -205,7 +201,7 @@ class TelemetryTests(unittest.TestCase):
             entry.options = options
             return True
         self.hass.config_entries = SimpleNamespace(async_update_entry=Mock(side_effect=save))
-        coordinator.update_simulation_options(update_number(OPTIONS, 'discharge_threshold_w', 1000))
+        coordinator.update_options(update_number(OPTIONS, 'discharge_threshold_w', 1000))
         reloaded = HemsCoordinator(self.hass, coordinator.config_entry)
         self.assertEqual(number_value(reloaded.config_entry.options, 'discharge_threshold_w'), 1000)
         self.assertFalse(reloaded.native.active)
@@ -246,20 +242,6 @@ class TelemetryTests(unittest.TestCase):
         status = summary(coordinator)['integration_status']
         self.assertEqual(set(status), {'HomeWizard', 'Marstek Modbus', 'Home Connect'})
         self.assertEqual(status['Home Connect'], 'Washer state available')
-
-    def test_loading_ownership_saves_cleaned_records_without_arming_control(self):
-        coordinator = self.coordinator()
-        coordinator._ownership.value = {'owners': {}, 'repause_until': {}, 'notices': {
-            'retired_load_consumption_notice': NOW.isoformat(),
-            'washer_consumption_notice': NOW.isoformat(),
-        }}
-        asyncio.run(coordinator.async_load_ownership())
-        self.assertEqual(coordinator._ownership.value, coordinator.simulation.storage_data())
-        self.assertEqual(coordinator._ownership.value['notices'], {
-            'washer_consumption_notice': NOW.isoformat(),
-        })
-        self.assertFalse(coordinator.native.active)
-
 
 if __name__ == '__main__':
     unittest.main()

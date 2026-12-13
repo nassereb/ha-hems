@@ -11,7 +11,6 @@ from ..models.battery import (
 )
 from ..models.readings import Reading
 from ..models.state import LiveControlResult
-from ..planning.appliances import CAPACITY_RISK
 from ..planning.battery import ReserveSchedule
 from ..planning.live_battery import LiveBatteryPlanner
 from ..planning.capacity import CapacityAssessment, Risk, quarter_at
@@ -22,6 +21,9 @@ from .safety import live_stage
 if TYPE_CHECKING:
     from .executor import NativeExecutor
     from .top_up import OffPeakTopUp
+
+
+CAPACITY_RISK = {Risk.AT_RISK, Risk.UNAVOIDABLE}
 
 
 class LiveControlPipeline:

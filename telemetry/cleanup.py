@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
 
 def remove_retired_sources(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Clean up HEMS's former car monitoring without touching the source integration."""
+    """Remove retired car monitoring bindings and entities."""
     options = dict(entry.options)
     for key in ("ev_power", "ev_status"):
         options.pop(key, None)

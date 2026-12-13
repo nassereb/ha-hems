@@ -134,7 +134,7 @@ class CapacityEngine:
         self._power: deque[Reading[float]] = deque()
 
     def configure_target(self, target_w: float) -> None:
-        """Adjust the simulation target without discarding measured quarter energy."""
+        """Adjust the quarter-hour target without discarding measured quarter energy."""
         if not isfinite(target_w) or target_w <= 0:
             raise ValueError("Capacity target must be finite and positive")
         self._target_w = target_w

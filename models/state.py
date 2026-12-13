@@ -1,24 +1,16 @@
-"""Immutable results for simulation, live control, and the published HEMS view."""
+"""Immutable live control results and measured observations."""
 
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from .appliances import Appliance, Coordination
+from .appliances import Appliance
 from .battery import Battery, BatteryPlan, FleetSnapshot, underlying_net_demand
 from .readings import MeterSnapshot, Reading
 from ..planning.capacity import CapacityAssessment
 
 if TYPE_CHECKING:
     from ..telemetry.marstek import NativeSettingChange
-
-
-@dataclass(frozen=True, slots=True)
-class SimulationResult:
-    """Hypothetical decisions; never evidence that a command was executed."""
-
-    batteries: BatteryPlan
-    coordination: Coordination
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,18 +24,16 @@ class LiveControlResult:
 
 @dataclass(frozen=True, slots=True)
 class HemsState:
-    """Published observations with distinct hypothetical and live results."""
+    """Published measurements and real control results."""
 
     meter: MeterSnapshot
     capacity: CapacityAssessment
-    simulation: SimulationResult
     live: LiveControlResult
     appliances: tuple[Appliance, ...]
     fleet: tuple[Battery, ...]
     measured_pv: Reading[float] | None
     evaluated_at: datetime
     last_success: datetime | None
-    notices_visible: bool
     native_setting_changes: tuple[NativeSettingChange, ...] = ()
 
     @property

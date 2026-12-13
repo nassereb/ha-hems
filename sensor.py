@@ -1,4 +1,4 @@
-"""Read-only simulation diagnostics and meter telemetry."""
+"""Read-only live control decisions and meter telemetry."""
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -18,12 +18,12 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import HemsConfigEntry
-from .models.battery import GridLease, Setting, Strategy, WorkMode
+from .models.battery import Setting, Strategy, WorkMode
 from .planning.capacity import CapacityAssessment, EnergySource, Risk
 from .const import DOMAIN, MODE
 from .coordinator import HemsCoordinator
 from .models.state import HemsState
-from .diagnostics import readback, resume_blockers, summary
+from .diagnostics import readback, summary
 from .control.permissions import Permission
 
 
@@ -81,7 +81,7 @@ def _fleet_soc(state: HemsState) -> float | None:
 # than everyday operating information.
 OPTIONAL_DIAGNOSTICS = frozenset({
     "verified_discharge",
-    "battery_strategy", "load_coordination", "underlying_net_demand",
+    "underlying_net_demand",
     "quarter_energy_source", "elapsed_average",
     "quarter_demand_so_far", "remaining_allowed_average",
     "quarter_import_low", "quarter_import_high", "quarter_budget",
@@ -94,13 +94,13 @@ SENSORS = (
         key="mode",
         translation_key="mode",
         device_class=SensorDeviceClass.ENUM,
-        options=["simulation", "native_supervision"],
+        options=["monitoring", "native_supervision"],
         value=lambda s: "native_supervision" if s.live.armed else MODE,
     ),
     HemsSensorDescription(
         key="battery_management",
         translation_key="battery_management",
-        value=lambda s: None,  # Uses the active executor, not the simulation result.
+        value=lambda s: None,  # Uses the active controller.
     ),
     HemsSensorDescription(
         key="meter_status",
@@ -147,13 +147,8 @@ SENSORS = (
         key="battery_strategy",
         translation_key="battery_strategy",
         device_class=SensorDeviceClass.ENUM,
-        options=list(Strategy),
-        value=lambda s: s.simulation.batteries.strategy,
-    ),
-    HemsSensorDescription(
-        key="load_coordination",
-        translation_key="load_coordination",
-        value=lambda s: s.simulation.coordination.status,
+        options=[*Strategy, "inactive", "waiting", "top_up", "releasing_top_up"],
+        value=lambda s: None,  # Resolved from the active controllers below.
     ),
     HemsSensorDescription(
         key="underlying_net_demand",
@@ -220,7 +215,7 @@ SENSORS = (
     ),
 )
 
-# Keep unique IDs stable so existing dashboards and explicit user choices survive.
+# Retain existing measurement IDs; the live strategy gets a new identity on upgrade.
 # Disabling an output entity never disables collection of its source measurement.
 SENSORS = tuple(
     replace(
@@ -236,7 +231,7 @@ SENSORS = tuple(
 async def async_setup_entry(
     hass: HomeAssistant, entry: HemsConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
-    """Expose the simulation state as read-only sensors."""
+    """Expose real control decisions and measurements."""
     # Remove retired copies on upgrade, including previously disabled entities.
     # Match only this entry's HEMS sensor outputs, never the source meter entities.
     registry = er.async_get(hass)
@@ -248,33 +243,6 @@ async def async_setup_entry(
         if entity.domain == "sensor" and entity.platform == DOMAIN and entity.unique_id in retired_ids:
             registry.async_remove(entity.entity_id)
     async_add_entities(HemsSensor(entry, description) for description in SENSORS)
-    async_add_entities([SimulationSampleSensor(entry)])
-
-
-class SimulationSampleSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
-    """Only the completed five-minute sample is exposed to Recorder."""
-
-    _attr_has_entity_name = True
-    _attr_translation_key = "simulation_sample"
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-    _attr_device_class = SensorDeviceClass.TIMESTAMP
-
-    def __init__(self, entry: HemsConfigEntry) -> None:
-        super().__init__(entry.runtime_data)
-        self._attr_unique_id = f"{entry.entry_id}_simulation_sample"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, entry.entry_id)}, name="HEMS", entry_type=DeviceEntryType.SERVICE
-        )
-
-    @property
-    def native_value(self) -> datetime | None:
-        sample = self.coordinator.monitor.latest
-        return sample.start if sample else None
-
-    @property
-    def extra_state_attributes(self) -> dict | None:
-        sample = self.coordinator.monitor.latest
-        return sample.fields if sample else None
 
 
 class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
@@ -289,7 +257,8 @@ class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
     def __init__(self, entry: HemsConfigEntry, description: HemsSensorDescription) -> None:
         super().__init__(entry.runtime_data)
         self.entity_description = description
-        self._attr_unique_id = f"{entry.entry_id}_{description.key}"
+        key = "live_battery_strategy" if description.key == "battery_strategy" else description.key
+        self._attr_unique_id = f"{entry.entry_id}_{key}"
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, entry.entry_id)},
             name="HEMS",
@@ -298,6 +267,8 @@ class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
 
     @property
     def native_value(self) -> float | str | datetime | None:
+        if self.entity_description.key == "battery_strategy":
+            return self.coordinator.battery_control.battery_strategy_state
         if self.entity_description.key == "battery_management":
             return self.coordinator.battery_control.battery_control_status
         return self.entity_description.value(self.coordinator.data)
@@ -317,57 +288,16 @@ class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
             return {
                 "reason": "Approved envelope for armed native capabilities, not delivered power."
             }
-        if self.entity_description.key == "load_coordination":
-            state = self.coordinator.data
-            plan = state.simulation.coordination
-            item = plan.next_step
-            return {
-                "simulation_only": True,
-                "optional_grid_charging_inhibited": plan.grid_inhibited,
-                "pending_step": item.public_code if item else None,
-                "affected_load": item.load if item else None,
-                "confirmation_deadline": item.expires_at.isoformat() if item else None,
-                "previous_outcome": plan.previous_outcome,
-                "owned_pauses": plan.paused,
-                "resumption_blockers": resume_blockers(state),
-                "notification_proposals": plan.notices if state.notices_visible else (),
-                "pending_notification": item.notice if item and state.notices_visible else None,
-                "last_notification_proposal": plan.last_notice if state.notices_visible else None,
-                "observed_loads": {
-                    load.load.value: {
-                        "operation": load.operation.value if load.operation else None,
-                        "power_w": round(load.power.value) if load.power else None,
-                        "pause_supported": load.can_pause,
-                        "resume_supported": load.can_resume,
-                    }
-                    for load in state.appliances
-                },
-            }
         if self.entity_description.key != "battery_strategy":
             return None
-        plan = self.coordinator.data.simulation.batteries
+        plan = self.coordinator.data.live.plan if self.coordinator.data.live.armed else None
         names = self.coordinator.telemetry.marstek.names
-        proposals = []
-        for item in plan.proposals:
-            value = item.value
-            if isinstance(value, GridLease):
-                value = {
-                    "method": value.method,
-                    "watts": value.watts,
-                    "expires_at": value.expires_at.isoformat(),
-                }
-            proposals.append(
-                {
-                    "battery": names[item.battery],
-                    "native_setting": item.setting,
-                    "value": value,
-                }
-            )
         return {
-            "simulation_only": True,
-            "winter_reserve_pct": plan.reserve,
-            "blockers": plan.blocked,
-            "modeled_targets": [
+            "decision_reason": self.coordinator.battery_control.battery_control_status,
+            "top_up_status": self.coordinator.top_up.status,
+            "winter_reserve_pct": plan.reserve if plan else None,
+            "blockers": plan.blocked if plan else (),
+            "planned_targets": [
                 {
                     "battery": names[t.key],
                     "reserve_pct": t.reserve,
@@ -377,9 +307,8 @@ class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
                     "charge_cutoff_pct": t.charge_cutoff,
                     "preferred_mode": "anti_feed" if t.grid is None else t.grid.method,
                 }
-                for t in plan.targets
+                for t in (plan.targets if plan else ())
             ],
-            "next_native_proposals": proposals,
             "recent_native_setting_changes": [
                 {
                     "battery": names[change.battery],
@@ -388,7 +317,6 @@ class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
                     "current": change.current,
                     "observed_at": change.observed_at.isoformat(),
                     "source": change.source,
-                    "hems_owned": False,
                 }
                 for change in self.coordinator.data.native_setting_changes
             ],

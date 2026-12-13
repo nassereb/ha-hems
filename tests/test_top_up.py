@@ -246,7 +246,7 @@ class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
         self.top_up._value = Mock(side_effect=lambda entity, now: values[entity])
         self.top_up._release = AsyncMock()
         async def write(*args, **kwargs):
-            self.top_up.configure(600)  # Simulate changing the setting during this step.
+            self.top_up.configure(600)  # Change the setting during this step.
             return NOW
         self.top_up._write = AsyncMock(side_effect=write)
         await self.top_up._run('0', 25)

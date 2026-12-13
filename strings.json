@@ -135,11 +135,16 @@
             "name": "Winter discharge reserves",
             "description": "Use five local start times in order. The last period continues until the first starts. These are discharge reserves, not charge targets.",
             "data": {
-              "start_1": "Period 1 starts", "reserve_1": "Period 1 reserve",
-              "start_2": "Period 2 starts", "reserve_2": "Period 2 reserve",
-              "start_3": "Period 3 starts", "reserve_3": "Period 3 reserve",
-              "start_4": "Period 4 starts", "reserve_4": "Period 4 reserve",
-              "start_5": "Period 5 starts", "reserve_5": "Period 5 reserve"
+              "start_1": "Period 1 starts",
+              "reserve_1": "Period 1 reserve",
+              "start_2": "Period 2 starts",
+              "reserve_2": "Period 2 reserve",
+              "start_3": "Period 3 starts",
+              "reserve_3": "Period 3 reserve",
+              "start_4": "Period 4 starts",
+              "reserve_4": "Period 4 reserve",
+              "start_5": "Period 5 starts",
+              "reserve_5": "Period 5 reserve"
             }
           },
           "load_sources": {
@@ -151,16 +156,6 @@
               "dishwasher_power": "Dishwasher power",
               "dryer_power": "Dryer power"
             }
-          },
-          "load_recovery": {
-            "name": "Load recovery",
-            "description": "Use a margin and sustained headroom before proposing restoration of a verified HEMS-owned pause.",
-            "data": {
-              "margin_w": "Recovery margin (W)",
-              "hold_seconds": "Recovery stability time (seconds)",
-              "minimum_pause_seconds": "Minimum pause (seconds)",
-              "warn_after_seconds": "Warn about long pauses after (seconds)"
-            }
           }
         }
       }
@@ -171,33 +166,57 @@
       "save_bindings_before_commissioning": "Save the changed fleet without commissioning checks first, then reopen options and commission the new bindings.",
       "invalid_fleet": "Select all three distinct Marstek Modbus devices with their required telemetry and native limits, or clear the selection.",
       "invalid_source": "Select a compatible source for this measurement, not a forecast or duplicate.",
-      "invalid_reserves": "Use five different local times in order and whole-number reserves from 10% to 100%.",
-      "invalid_recovery": "Use values within the displayed bounds and a warning time no shorter than the minimum pause."
+      "invalid_reserves": "Use five different local times in order and whole-number reserves from 10% to 100%."
     }
   },
   "entity": {
     "sensor": {
-      "battery_management": { "name": "Battery management" },
+      "battery_management": {
+        "name": "Battery management"
+      },
       "mode": {
         "name": "Operating mode",
-        "state": { "simulation": "Simulation", "native_supervision": "Native supervision" }
+        "state": {
+          "native_supervision": "Native supervision",
+          "monitoring": "Monitoring"
+        }
       },
       "meter_status": {
         "name": "Meter status",
-        "state": { "ready": "Ready", "degraded": "Degraded" }
+        "state": {
+          "ready": "Ready",
+          "degraded": "Degraded"
+        }
       },
-      "grid_import": { "name": "Grid import power" },
-      "grid_export": { "name": "Grid export power" },
-      "measured_solar": { "name": "Measured solar power" },
-      "fleet_charge": { "name": "Battery charging power" },
-      "fleet_discharge": { "name": "Battery discharging power" },
-      "fleet_soc": { "name": "Combined battery SOC" },
-      "live_readiness": { "name": "Live readiness" },
-      "last_success": { "name": "Last successful evaluation" },
-      "simulation_sample": { "name": "Simulation sample" },
-      "verified_discharge": { "name": "Verified discharge capacity" },
+      "grid_import": {
+        "name": "Grid import power"
+      },
+      "grid_export": {
+        "name": "Grid export power"
+      },
+      "measured_solar": {
+        "name": "Measured solar power"
+      },
+      "fleet_charge": {
+        "name": "Battery charging power"
+      },
+      "fleet_discharge": {
+        "name": "Battery discharging power"
+      },
+      "fleet_soc": {
+        "name": "Combined battery SOC"
+      },
+      "live_readiness": {
+        "name": "Live readiness"
+      },
+      "last_success": {
+        "name": "Last successful evaluation"
+      },
+      "verified_discharge": {
+        "name": "Verified discharge capacity"
+      },
       "battery_strategy": {
-        "name": "Battery strategy (simulation)",
+        "name": "Battery strategy",
         "state": {
           "not_configured": "Batteries not configured",
           "degraded": "Insufficient or conflicting measurements",
@@ -206,11 +225,16 @@
           "solar": "Solar capture",
           "grid_charge": "Bounded off-peak charging",
           "grid_blocked": "Off-peak charging blocked",
-          "capacity": "Capacity protection"
+          "capacity": "Capacity protection",
+          "inactive": "Inactive",
+          "waiting": "Waiting",
+          "top_up": "Off-peak top-up",
+          "releasing_top_up": "Releasing top-up control"
         }
       },
-      "underlying_net_demand": { "name": "Net demand before battery compensation" },
-      "load_coordination": { "name": "Load coordination (simulation)" },
+      "underlying_net_demand": {
+        "name": "Net demand before battery compensation"
+      },
       "capacity_status": {
         "name": "Capacity risk",
         "state": {
@@ -224,49 +248,83 @@
       },
       "quarter_energy_source": {
         "name": "Quarter energy source",
-        "state": { "import_counter": "Import counter", "native_demand": "Native demand" }
+        "state": {
+          "import_counter": "Import counter",
+          "native_demand": "Native demand"
+        }
       },
-      "elapsed_average": { "name": "Elapsed quarter average estimate" },
-      "quarter_demand_so_far": { "name": "Quarter demand so far estimate" },
-      "predicted_quarter_average": { "name": "Predicted final quarter average" },
-      "required_reduction": { "name": "Estimated required power reduction" },
-      "remaining_allowed_average": { "name": "Remaining allowed average import" },
-      "quarter_import_low": { "name": "Quarter import lower estimate" },
-      "quarter_import_high": { "name": "Quarter import upper estimate" },
-      "quarter_budget": { "name": "Quarter energy budget" },
-      "remaining_budget": { "name": "Remaining quarter energy estimate" },
-      "remaining_quarter": { "name": "Remaining quarter time" },
-      "elapsed_quarter": { "name": "Elapsed quarter time" }
+      "elapsed_average": {
+        "name": "Elapsed quarter average estimate"
+      },
+      "quarter_demand_so_far": {
+        "name": "Quarter demand so far estimate"
+      },
+      "predicted_quarter_average": {
+        "name": "Predicted final quarter average"
+      },
+      "required_reduction": {
+        "name": "Estimated required power reduction"
+      },
+      "remaining_allowed_average": {
+        "name": "Remaining allowed average import"
+      },
+      "quarter_import_low": {
+        "name": "Quarter import lower estimate"
+      },
+      "quarter_import_high": {
+        "name": "Quarter import upper estimate"
+      },
+      "quarter_budget": {
+        "name": "Quarter energy budget"
+      },
+      "remaining_budget": {
+        "name": "Remaining quarter energy estimate"
+      },
+      "remaining_quarter": {
+        "name": "Remaining quarter time"
+      },
+      "elapsed_quarter": {
+        "name": "Elapsed quarter time"
+      }
     },
     "number": {
-      "capacity_target_w": { "name": "Quarter-hour import target" },
-      "top_up_charge_power_w": { "name": "Off-peak top-up charging power" },
-      "top_up_target_soc": { "name": "Off-peak top-up target charge" },
-      "operational_import_w": { "name": "Operational grid import target" },
-      "discharge_threshold_w": { "name": "Ordinary discharge threshold" },
-      "discharge_hysteresis_w": { "name": "Ordinary discharge buffer" },
-      "grid_soc_target": { "name": "Grid charging SOC target" },
-      "solar_soc_target": { "name": "Solar charging SOC target" },
-      "emergency_soc_reserve": { "name": "Capacity protection minimum charge" },
-      "margin_w": { "name": "Recovery margin" },
-      "hold_seconds": { "name": "Stable recovery duration" },
-      "minimum_pause_seconds": { "name": "Minimum pause duration" },
-      "warn_after_seconds": { "name": "Maximum pause warning duration" },
-      "battery_1_charge_w": { "name": "Battery 1 charge cap" },
-      "battery_1_discharge_w": { "name": "Battery 1 discharge cap" },
-      "battery_2_charge_w": { "name": "Battery 2 charge cap" },
-      "battery_2_discharge_w": { "name": "Battery 2 discharge cap" },
-      "battery_3_charge_w": { "name": "Battery 3 charge cap" },
-      "battery_3_discharge_w": { "name": "Battery 3 discharge cap" }
+      "capacity_target_w": {
+        "name": "Quarter-hour import target"
+      },
+      "top_up_charge_power_w": {
+        "name": "Off-peak top-up charging power"
+      },
+      "top_up_target_soc": {
+        "name": "Off-peak top-up target charge"
+      },
+      "discharge_threshold_w": {
+        "name": "Ordinary discharge threshold"
+      },
+      "discharge_hysteresis_w": {
+        "name": "Ordinary discharge buffer"
+      },
+      "solar_soc_target": {
+        "name": "Solar charging SOC target"
+      },
+      "emergency_soc_reserve": {
+        "name": "Capacity protection minimum charge"
+      }
     },
     "switch": {
-      "show_simulation_notices": { "name": "Show simulation notices" },
-      "automatic_management": { "name": "Automatic management" },
-      "capacity_protection": { "name": "Capacity protection" },
-      "winter_preservation": { "name": "Winter energy preservation" }
+      "automatic_management": {
+        "name": "Automatic management"
+      },
+      "capacity_protection": {
+        "name": "Capacity protection"
+      },
+      "winter_preservation": {
+        "name": "Winter energy preservation"
+      }
     },
     "button": {
-      "stop_hems": { "name": "Stop HEMS" }
+      "stop_hems": {
+        "name": "Stop HEMS"
+      }
     }
   }
 }

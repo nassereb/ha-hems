@@ -14,7 +14,6 @@ from .const import AUTOMATIC_MANAGEMENT, CAPACITY_PROTECTION, DOMAIN, WINTER_PRE
 from .coordinator import HemsCoordinator
 from .control.executor import async_require_admin
 from .control.permissions import Control
-from .settings import SHOW_NOTICES
 
 
 async def async_setup_entry(
@@ -22,7 +21,6 @@ async def async_setup_entry(
 ) -> None:
     async_add_entities(
         [
-            SimulationNotices(entry),
             OffPeakTopUpSwitch(entry),
             *(
                 HouseholdSwitch(entry, key)
@@ -110,36 +108,6 @@ class OffPeakTopUpSwitch(CoordinatorEntity[HemsCoordinator], SwitchEntity):
     async def async_turn_off(self, **kwargs: Any) -> None:
         self.coordinator.battery_control.set_top_up(False)
         self.async_write_ha_state()
-
-
-class SimulationNotices(CoordinatorEntity[HemsCoordinator], SwitchEntity):
-    _attr_has_entity_name = True
-    _attr_entity_category = EntityCategory.CONFIG
-    _attr_translation_key = SHOW_NOTICES
-
-    def __init__(self, entry: HemsConfigEntry) -> None:
-        super().__init__(entry.runtime_data)
-        self._attr_unique_id = f"{entry.entry_id}_{SHOW_NOTICES}"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, entry.entry_id)},
-            name="HEMS",
-            entry_type=DeviceEntryType.SERVICE,
-        )
-
-    @property
-    def is_on(self) -> bool:
-        return self.coordinator.config_entry.options.get(SHOW_NOTICES, True)
-
-    async def async_turn_on(self, **kwargs: Any) -> None:
-        self._set_preference(True)
-
-    async def async_turn_off(self, **kwargs: Any) -> None:
-        self._set_preference(False)
-
-    def _set_preference(self, enabled: bool) -> None:
-        self.coordinator.update_simulation_options(
-            {**self.coordinator.config_entry.options, SHOW_NOTICES: enabled}
-        )
 
 
 _LABEL = {

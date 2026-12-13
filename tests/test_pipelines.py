@@ -1,10 +1,9 @@
-"""Behavioral regression tests for simulation and live battery planning."""
+"""Behavioral regression tests for live battery planning."""
 
 import support  # noqa: F401
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import Mock
 import unittest
 
 from hems.models.battery import (
@@ -12,21 +11,15 @@ from hems.models.battery import (
     SiteLimits, Strategy, Target, WorkMode,
 )
 from hems.models.readings import Reading
-from hems.planning.simulation_battery import SimulationBatteryPlanner
 from hems.planning.live_battery import LiveBatteryPlanner
 from hems.planning.capacity import Risk
 from hems.control.permissions import Control, Permission
 from hems.control.safety import live_stage
 from hems.control.live import LiveControlPipeline
-from hems.planning.simulation import SimulationPipeline
 from hems.planning.battery import DEFAULT_WINTER
-from hems.models.appliances import Appliance, Coordination, Load, Operation, Recovery, Step
-from hems.models.battery import BatteryPlan, Proposal, Setting
-from hems.models.readings import MeterSnapshot
-from hems.models.state import HemsState, LiveControlResult, SimulationResult
+from hems.models.battery import Proposal, Setting
+from hems.models.state import LiveControlResult
 from hems.planning.capacity import CapacityAssessment, EnergyEvidence, EnergySource, quarter_at
-from hems.settings import BatteryPolicy
-from hems.monitoring import SimulationMonitor
 
 NOW = datetime(2026, 12, 11, 12, 5, tzinfo=UTC)
 PROOF = Permission(
@@ -49,12 +42,8 @@ ARMED = {"battery": frozenset({Control.DISCHARGE, Control.CAPACITY})}
 
 
 class ExistingPolicyTests(unittest.TestCase):
-    def test_simulation_and_live_both_support_peak(self):
-        simulation = SimulationBatteryPlanner(local_tz=UTC)
+    def test_live_supports_peak(self):
         live = LiveBatteryPlanner(local_tz=UTC, site=SiteLimits(800, 800))
-        simulated = simulation.observe(FRAME)
-        self.assertEqual(simulated.strategy, Strategy.CAPACITY)
-        self.assertEqual(simulated.targets[0].discharge_w, 500)
         plan = live.observe(FRAME)
         self.assertEqual(plan.strategy, Strategy.CAPACITY)
         self.assertEqual(plan.targets[0].discharge_w, 500)
@@ -83,11 +72,6 @@ def assessment(risk=Risk.AT_RISK, predicted=2800):
         predicted_final_w=predicted, required_reduction_w=500,
         remaining_allowed_average_w=2000,
     )
-
-
-def appliance(operation=Operation.ACTIVE, watts=3000):
-    return Appliance(load=Load.WASHER, operation=Reading(operation, NOW),
-                     power=Reading(watts, NOW))
 
 
 def executor(armed=None):
@@ -273,133 +257,6 @@ class LivePipelineTests(unittest.TestCase):
         result = pipeline.observe(self.frame(), self.executor, TOP_UP)
         self.assertEqual(result.authorized_discharge_w, 400)
         self.assertLessEqual(result.plan.targets[0].discharge_w, 400)
-
-
-class SimulationPipelineTests(unittest.TestCase):
-    def setUp(self):
-        self.pipeline = SimulationPipeline(local_tz=UTC, reserve_schedule=DEFAULT_WINTER,
-                                           policy=BatteryPolicy(), recovery=Recovery())
-        self.meter = MeterSnapshot(FRAME.grid, Reading(1000, NOW), None, None, None)
-        self.loads = tuple(appliance() if load is Load.WASHER else Appliance(load=load) for load in Load)
-
-    def observe(self, **overrides):
-        values = dict(now=NOW, meter=self.meter, assessment=assessment(), fleet=(UNIT,),
-                      loads=self.loads, pv=None)
-        values.update(overrides)
-        return self.pipeline.observe(**values)
-
-    def test_active_appliance_does_not_block_simulated_peak_support(self):
-        result = self.observe()
-        self.assertIsInstance(result, SimulationResult)
-        self.assertEqual(result.batteries.strategy, Strategy.CAPACITY)
-        self.assertEqual(result.batteries.targets[0].discharge_w, 500)
-        self.assertEqual(result.batteries.proposals, ())
-        self.assertEqual(result.coordination.status, "proposal_only")
-        self.assertEqual(result.coordination.next_step.public_code, "washer_consumption_notice")
-
-    def test_simulation_uses_batteries_before_appliance_notices(self):
-        unit = replace(UNIT, discharge_cutoff=10, capabilities=replace(
-            UNIT.capabilities, self_limits=True, zero_discharge=True, zero_charge=True,
-            manufacturer_floor=10, native_soc_limits=True,
-            discharge_soc=NativeRange(10, 100, 1)))
-        self.pipeline._batteries.configure_site(SiteLimits(800, 800))
-        result = self.observe(fleet=(unit,))
-        self.assertEqual(result.coordination.next_step.step, Step.DISCHARGE)
-        self.assertEqual(result.batteries.proposals, (
-            Proposal("battery", Setting.DISCHARGE_W, 500),
-        ))
-
-    def test_optional_appliance_status_does_not_change_ordinary_battery_decisions(self):
-        load_cases = [appliance(), appliance(Operation.WAITING, 0), appliance(Operation.PAUSED, 0),
-                      appliance(Operation.IDLE, 0), Appliance(load=Load.WASHER),
-                      replace(appliance(), power=Reading(2000, NOW - timedelta(seconds=76)))]
-        for load in load_cases:
-            with self.subTest(load=load):
-                pipeline = SimulationPipeline(local_tz=UTC, reserve_schedule=DEFAULT_WINTER,
-                                               policy=BatteryPolicy(), recovery=Recovery())
-                for seconds in (0, 10, 20):
-                    now = NOW + timedelta(seconds=seconds)
-                    result = pipeline.observe(
-                        now=now,
-                        meter=replace(self.meter, power=Reading(2778, now)),
-                        assessment=replace(assessment(Risk.WITHIN_TARGET, predicted=1165),
-                                           evidence=EnergyEvidence(200, 202, now, EnergySource.COUNTER)),
-                        fleet=(replace(UNIT, ac=Reading(0, now)),), loads=(load,), pv=None,
-                    )
-                self.assertEqual(result.batteries.strategy, Strategy.SELF_CONSUMPTION)
-                self.assertEqual(result.batteries.net_demand_w, 2778)
-                self.assertEqual(result.batteries.targets[0].discharge_w, 800)
-                self.assertFalse(result.coordination.grid_inhibited)
-
-    def test_retired_load_pause_records_do_not_inhibit_batteries(self):
-        stored = {"owners": {"retired_load": {
-            "since": NOW.isoformat(), "session": "old-session", "marker": "old-pause",
-            "restart_w": 2300,
-        }}, "notices": {
-            "retired_load_consumption_notice": NOW.isoformat(),
-            "washer_consumption_notice": NOW.isoformat(),
-        }}
-        self.pipeline.restore_ownership(stored)
-        result = self.observe(assessment=assessment(Risk.WITHIN_TARGET))
-        self.assertEqual(result.coordination.paused, ())
-        self.assertFalse(result.coordination.grid_inhibited)
-        self.assertEqual(self.pipeline.storage_data()["owners"], {})
-        self.assertEqual(self.pipeline.storage_data()["notices"], {
-            "washer_consumption_notice": NOW.isoformat(),
-        })
-
-    def test_selected_intervention_is_the_only_exposed_battery_proposal(self):
-        first = Proposal("battery", Setting.DISCHARGE_W, 300)
-        second = Proposal("battery", Setting.CHARGE_W, 0)
-        self.pipeline._batteries = Mock()
-        self.pipeline._batteries.observe.return_value = BatteryPlan(
-            Strategy.CAPACITY, proposals=(first, second)
-        )
-        self.pipeline._loads = Mock()
-        step = SimpleNamespace(native=(first,))
-        for status, expected in (("proposal_only", (first,)), ("waiting_reassessment", ())):
-            with self.subTest(status=status):
-                self.pipeline._loads.observe.return_value = Coordination(status, next_step=step)
-                self.assertEqual(self.observe().batteries.proposals, expected)
-
-    def test_grid_inhibition_removes_grid_start_but_preserves_other_proposals(self):
-        start = Proposal("battery", Setting.START_GRID, None)
-        stop = Proposal("battery", Setting.DISCHARGE_W, 0)
-        self.pipeline._batteries = Mock()
-        self.pipeline._batteries.observe.return_value = BatteryPlan(
-            Strategy.PRESERVE, proposals=(start, stop)
-        )
-        self.pipeline._loads = Mock()
-        self.pipeline._loads.observe.return_value = Coordination("monitoring", grid_inhibited=True)
-        result = self.observe(assessment=assessment(Risk.WITHIN_TARGET))
-        self.assertEqual(result.batteries.proposals, (stop,))
-
-    def test_ownership_roundtrip_preserves_configured_recovery(self):
-        recovery = Recovery(hold_seconds=120)
-        self.pipeline.configure(BatteryPolicy(), recovery)
-        stored = self.pipeline.storage_data()
-        self.pipeline.restore_ownership(stored)
-        self.assertEqual(self.pipeline.storage_data(), stored)
-        self.assertEqual(self.pipeline._loads.recovery, recovery)
-
-    def test_monitor_keeps_existing_summary_schema_with_separate_results(self):
-        result = self.observe()
-        state = HemsState(
-            meter=self.meter, capacity=assessment(), simulation=result,
-            live=LiveControlResult(armed=True), appliances=self.loads, fleet=(UNIT,),
-            measured_pv=None, evaluated_at=NOW, last_success=NOW, notices_visible=True,
-        )
-        monitor = SimulationMonitor()
-        monitor.observe(state)
-        self.assertIsNone(monitor.latest)
-        monitor.observe(replace(state, evaluated_at=NOW + timedelta(minutes=5)))
-        fields = monitor.latest.fields
-        self.assertEqual(fields["schema"], 1)
-        self.assertTrue(fields["simulation_only"])
-        self.assertTrue(fields["native_control_armed"])
-        self.assertEqual(fields["hypothetical"]["strategy"], Strategy.CAPACITY)
-        self.assertEqual(fields["hypothetical"]["proposal_counts"], {"washer_consumption_notice": 1})
-        self.assertEqual(fields["measurements"]["grid_w"], 3000)
 
 
 if __name__ == "__main__":

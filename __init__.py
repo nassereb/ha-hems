@@ -31,4 +31,3 @@ async def async_unload_entry(hass: HomeAssistant, entry: HemsConfigEntry) -> Non
     await entry.runtime_data.native.async_close()
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         raise ConfigEntryError("Could not unload HEMS platforms")
-    await entry.runtime_data.async_flush_ownership()

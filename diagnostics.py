@@ -3,9 +3,8 @@
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from .models.battery import Battery, Strategy
+from .models.battery import Battery
 from .models.appliances import Load
-from .planning.capacity import Risk
 from .const import MODE
 from .models.readings import Reading
 
@@ -14,7 +13,6 @@ if TYPE_CHECKING:
 
     from . import HemsConfigEntry
     from .coordinator import HemsCoordinator
-    from .models.state import HemsState
 
 
 COMMISSIONING = {
@@ -26,22 +24,6 @@ COMMISSIONING = {
     "Bosch wash control": "Pause/resume and remote control not commissioned; monitor-only",
     "Automation ownership": "Reconcile existing manual and legacy writers before any live control",
 }
-
-_REASONS = {
-    Strategy.NOT_CONFIGURED: "Select the three Marstek devices in HEMS options.",
-    Strategy.DEGRADED: "Readings are missing, stale, unaligned, or conflict with safety limits.",
-    Strategy.PRESERVE: "Preserve the active SOC reserve or wait for sustained demand.",
-    Strategy.SELF_CONSUMPTION: "Sustained net demand allows a modeled native discharge limit.",
-    Strategy.SOLAR: "Measured PV and battery-compensated export indicate a solar surplus.",
-    Strategy.GRID_CHARGE: "A modeled off-peak window and headroom meet policy.",
-    Strategy.GRID_BLOCKED: "The optional grid charge did not clear its interlocks.",
-    Strategy.CAPACITY: "Quarter-hour capacity risk takes priority over ordinary reserve behavior.",
-}
-
-
-def decision_reason(strategy: Strategy) -> str:
-    return _REASONS[strategy]
-
 
 def _age(reading: Reading | None, now: datetime) -> float | None:
     return round(max(0.0, (now - reading.reported_at).total_seconds()), 1) if reading else None
@@ -83,13 +65,12 @@ def summary(coordinator: HemsCoordinator) -> dict:
         **{f"Battery {i} AC": battery.ac for i, battery in enumerate(state.fleet, 1)},
         **{f"{appliance.load.value} power": appliance.power for appliance in state.appliances},
     }
-    strategy = coordinator.battery_control.live_battery_strategy
     ready_batteries = sum(map(battery_available, state.fleet))
     return {
         "operating_mode": "native_supervision" if state.live.armed else MODE,
         "live_readiness": "armed" if state.live.armed else "blocked",
         "capacity_risk": state.capacity.risk.value,
-        "battery_strategy": strategy.value if strategy is not None else None,
+        "battery_strategy": coordinator.battery_control.battery_strategy_state,
         "decision_reason": coordinator.battery_control.battery_control_status,
         "last_successful_evaluation": state.last_success.isoformat()
         if state.last_success
@@ -109,22 +90,6 @@ def summary(coordinator: HemsCoordinator) -> dict:
         "approved_discharge_w": state.live.authorized_discharge_w,
         "commissioning": COMMISSIONING,
     }
-
-
-def resume_blockers(state: HemsState) -> list[str]:
-    blockers = []
-    if not state.simulation.coordination.paused:
-        blockers.append("No proven HEMS-owned pause.")
-    if state.capacity.risk is not Risk.WITHIN_TARGET or state.simulation.batteries.net_demand_w is None:
-        blockers.append("Fresh capacity headroom is not established.")
-    for appliance in state.appliances:
-        if appliance.load is not Load.WASHER:
-            continue
-        if not appliance.can_resume:
-            blockers.append(
-                f"{appliance.load.value.upper()}: automatic resumption is not commissioned."
-            )
-    return blockers
 
 
 async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: HemsConfigEntry) -> dict:

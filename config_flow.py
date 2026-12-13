@@ -28,7 +28,6 @@ from homeassistant.helpers.selector import (
     TimeSelector,
 )
 
-from .models.appliances import RECOVERY_BOUNDS, RECOVERY_DEFAULTS, RECOVERY_OPTIONS, Recovery
 from .planning.battery import DEFAULT_WINTER, WINTER_PROFILE, parse_winter_profile
 from .const import (
     AUTOMATIC_MANAGEMENT,
@@ -129,7 +128,7 @@ class HemsConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Remap sensors without changing the simulation-only operating mode."""
+        """Remap sensors and configure real battery control."""
         entry = self._get_reconfigure_entry()
         errors: dict[str, str] = {}
         if user_input is not None:
@@ -239,10 +238,6 @@ class HemsOptionsFlow(OptionsFlowWithReload):
                 parse_winter_profile(user_input.get(WINTER_PROFILE))
             except KeyError, ValueError, TypeError:
                 errors[WINTER_PROFILE] = "invalid_reserves"
-            try:
-                Recovery.from_options(user_input.get(RECOVERY_OPTIONS))
-            except ValueError, TypeError:
-                errors[RECOVERY_OPTIONS] = "invalid_recovery"
             permits = dict(self.config_entry.options.get(NATIVE_PERMITS, {}))
             submitted_fleet = tuple(user_input.get(BATTERY_DEVICES) or ())
             if submitted_fleet != saved_fleet:
@@ -294,21 +289,6 @@ class HemsOptionsFlow(OptionsFlowWithReload):
                             else {"device_class": "power"}
                         ),
                     }
-                )
-            )
-        recovery_editors = {}
-        saved_recovery = current.get(RECOVERY_OPTIONS, {})
-        for key, (low, high) in RECOVERY_BOUNDS.items():
-            default = RECOVERY_DEFAULTS[key]
-            recovery_editors[probatio.Required(key, default=saved_recovery.get(key, default))] = (
-                NumberSelector(
-                    NumberSelectorConfig(
-                        min=low,
-                        max=high,
-                        step=1,
-                        mode=NumberSelectorMode.BOX,
-                        unit_of_measurement="W" if key == "margin_w" else "s",
-                    )
                 )
             )
         period_editors = {}
@@ -374,9 +354,6 @@ class HemsOptionsFlow(OptionsFlowWithReload):
                 ),
                 probatio.Optional(LOAD_SOURCES): section(
                     probatio.Schema(load_editors), {"collapsed": True}
-                ),
-                probatio.Optional(RECOVERY_OPTIONS): section(
-                    probatio.Schema(recovery_editors), {"collapsed": True}
                 ),
                 **native_editors,
             }

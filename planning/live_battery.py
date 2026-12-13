@@ -1,7 +1,7 @@
 """Live battery targets with observed allocation preferences."""
 
 from ..control.permissions import SITE_SOLAR_LIMIT_W, SOLAR_LIMIT_W
-from ..models.battery import Battery, FleetSnapshot, Proposal, Target
+from ..models.battery import Battery, FleetSnapshot, Target
 from .battery import _BatteryPlanner
 
 
@@ -11,16 +11,10 @@ class LiveBatteryPlanner(_BatteryPlanner):
     unit_charge_limit_w = SOLAR_LIMIT_W
     fleet_charge_limit_w = SITE_SOLAR_LIMIT_W
 
-    def _proposals(
-        self, s: FleetSnapshot, targets: tuple[Target, ...], *,
-        ready: bool, emergency: bool, grid_eligible: bool,
-    ) -> tuple[tuple[Proposal, ...], tuple[str, ...]]:
-        return (), ()  # LiveControlPipeline selects commands through safety.live_stage().
-
     def _allocation_order(
         self, s: FleetSnapshot, targets: tuple[Target, ...], *, discharge: bool,
     ) -> tuple[set[str], list[tuple[Battery, Target]]]:
-        # Discharge preferences follow observed native caps, not hypothetical history.
+        # Discharge preferences follow observed native caps.
         previous = (
             {b.key for b in s.batteries if b.max_discharge_w}
             if discharge else {t.key for t in self._prior if t.charge_w}

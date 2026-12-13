@@ -10,7 +10,7 @@ import zipfile
 
 ROOT_MODULES = (
     "__init__.py", "button.py", "config_flow.py", "const.py", "coordinator.py",
-    "diagnostics.py", "monitoring.py", "number.py", "sensor.py", "settings.py", "switch.py",
+    "diagnostics.py", "number.py", "sensor.py", "settings.py", "switch.py",
 )
 PACKAGES = ("control", "models", "planning", "telemetry", "translations", "brand")
 

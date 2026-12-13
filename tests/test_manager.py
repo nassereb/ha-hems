@@ -32,7 +32,7 @@ class BatteryControlManagerTests(unittest.IsolatedAsyncioTestCase):
         self.state = SimpleNamespace(fleet=self.fleet)
         self.frame = FleetSnapshot(now=NOW, batteries=self.fleet, grid=Reading(1000, NOW))
         self.telemetry = SimpleNamespace(batteries=Mock(side_effect=lambda now: self.fleet))
-        self.top_up = SimpleNamespace(enabled=False, status='Off')
+        self.top_up = SimpleNamespace(enabled=False, engaged=False, status='Off')
         self.top_up.enable = Mock(side_effect=lambda **kwargs: setattr(self.top_up, 'enabled', True))
         self.top_up.disable = Mock(side_effect=lambda: setattr(self.top_up, 'enabled', False))
         self.refresh = Mock()
@@ -258,13 +258,38 @@ class BatteryControlManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.manager.armed['battery'], {Control.DISCHARGE})
         self.assertFalse(self.manager.capacity_control_enabled)
 
-    def test_policy_change_disarms_but_notice_preference_does_not(self):
+    def test_policy_change_disarms_management(self):
         self.manager.start_automatic()
-        self.manager.disarm_for_policy_change({'show_simulation_notices': False})
-        self.assertTrue(self.manager.discharge_managed)
         self.manager.disarm_for_policy_change({'capacity_target_w': 3000})
         self.assertFalse(self.manager.discharge_managed)
         self.assertEqual(self.manager.status['battery'], 'policy_changed_disarmed')
+
+    def test_strategy_reports_live_decisions_and_clears_when_disarmed(self):
+        self.assertEqual(self.manager.battery_strategy_state, 'inactive')
+        self.manager.start_automatic()
+        self.assertEqual(self.manager.battery_strategy_state, 'waiting')
+        for strategy in (Strategy.PRESERVE, Strategy.SOLAR, Strategy.SELF_CONSUMPTION,
+                         Strategy.CAPACITY, Strategy.DEGRADED):
+            self.live.plan = BatteryPlan(strategy)
+            self.assertEqual(self.manager.battery_strategy_state, strategy.value)
+        self.manager.stop_automatic()
+        # A previous plan must never appear as an active decision after Stop.
+        self.assertEqual(self.manager.battery_strategy_state, 'inactive')
+
+    def test_top_up_ownership_takes_priority_over_discharge_strategy(self):
+        self.manager.start_automatic()
+        self.live.plan = BatteryPlan(Strategy.SELF_CONSUMPTION)
+        self.top_up.engaged = True
+        self.top_up.enabled = True
+        self.top_up.status = 'Starting top-up'
+        self.assertEqual(self.manager.battery_strategy_state, 'waiting')
+        self.top_up.status = 'Charging'
+        self.assertEqual(self.manager.battery_strategy_state, 'top_up')
+        self.assertEqual(self.manager.battery_control_status, 'Charging')
+        self.top_up.status = 'Releasing RS485 control'
+        self.assertEqual(self.manager.battery_strategy_state, 'releasing_top_up')
+        self.top_up.engaged = False
+        self.assertEqual(self.manager.battery_strategy_state, Strategy.SELF_CONSUMPTION.value)
 
     def test_top_up_power_change_does_not_disarm_discharge_management(self):
         self.manager.start_automatic()

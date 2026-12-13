@@ -1,4 +1,4 @@
-"""Shared battery calculations and state history for the simulation and live planners."""
+"""Battery calculations and history for real control."""
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
@@ -15,9 +15,7 @@ from ..models.battery import (
     Battery,
     BatteryPlan,
     FleetSnapshot,
-    GridLease,
     NativeRange,
-    Proposal,
     SiteLimits,
     Strategy,
     Target,
@@ -29,12 +27,7 @@ from ..const import METER_MAX_AGE
 from ..settings import BatteryPolicy, UnitCaps
 
 _THRESHOLD_HOLD = timedelta(seconds=20)
-_NATIVE_SETTLE = timedelta(seconds=30)
-_GRID_RECOVERY = timedelta(minutes=5)
-_EXPIRY_BUFFER = timedelta(seconds=60)
-_MAX_LEASE = timedelta(minutes=5)
 _HEADROOM_W = 100
-_MIN_LEASE = timedelta(minutes=1)
 _RISK = {Risk.AT_RISK, Risk.UNAVOIDABLE}
 WINTER_PROFILE = "winter_profile"
 DEFAULT_WINTER = tuple(
@@ -120,10 +113,6 @@ class _BatteryPlanner(ABC):
         self._threshold_since: datetime | None = None
         self._last_grid_report: datetime | None = None
         self._last_now: datetime | None = None
-        self._grid_blocked_until: datetime | None = None
-        self._grid_was_active = False
-        self._native_state: tuple[tuple, ...] = ()
-        self._settle_until: datetime | None = None
         self._prior: tuple[Target, ...] = ()
 
     def configure(self, policy: BatteryPolicy) -> None:
@@ -172,7 +161,6 @@ class _BatteryPlanner(ABC):
         correction = s.peak_correction_w
         emergency = s.capacity_risk in _RISK or correction is not None
         lease_active = any(b.grid_lease is not None for b in s.batteries)
-        self._reconcile(s, emergency, lease_active)
         ready = net is not None and all(_ready(b) for b in s.batteries)
         self._track_demand(s, net if ready and not emergency else None)
         targets = tuple(
@@ -186,7 +174,6 @@ class _BatteryPlanner(ABC):
             for b in s.batteries
         )
         blockers: set[str] = set()
-        grid_eligible = False
         if not ready:
             strategy = Strategy.DEGRADED
             blockers.add("unavailable_or_unaligned_battery_data")
@@ -223,20 +210,12 @@ class _BatteryPlanner(ABC):
         ):
             strategy = Strategy.SOLAR
             targets = self._allocate(s, targets, min(-net, s.solar_w) - _HEADROOM_W)
-        elif s.off_peak_until is not None and s.off_peak_until > s.now:
-            targets, reason = self._grid_targets(s, targets, net)
-            grid_eligible = reason is None
-            strategy = Strategy.GRID_CHARGE if grid_eligible else Strategy.GRID_BLOCKED
-            if reason:
-                blockers.add(reason)
         elif self._ordinary:
             strategy = Strategy.SELF_CONSUMPTION
             targets = self._allocate(s, targets, max(0, net), discharge=True)
         else:
             strategy = Strategy.PRESERVE
 
-        if s.off_peak_until is None:
-            blockers.add("off_peak_contract_window_unverified")
         if self._site.discharge_w is None or self._site.charge_w is None:
             blockers.add("installation_limits_unverified")
         if not self._site.shared_p1 and len(s.batteries) > 1:
@@ -248,20 +227,10 @@ class _BatteryPlanner(ABC):
             for b in s.batteries
         ):
             blockers.add("external_native_mode_not_reconciled")
-        proposals, restrictions = self._proposals(
-            s, targets, ready=ready, emergency=emergency, grid_eligible=grid_eligible
-        )
         self._prior = targets
         return BatteryPlan(
-            strategy, net, reserve, targets, proposals, tuple(sorted(blockers.union(restrictions)))
+            strategy, net, reserve, targets, (), tuple(sorted(blockers))
         )
-
-    @abstractmethod
-    def _proposals(
-        self, s: FleetSnapshot, targets: tuple[Target, ...], *,
-        ready: bool, emergency: bool, grid_eligible: bool,
-    ) -> tuple[tuple[Proposal, ...], tuple[str, ...]]:
-        """Publish hypothetical proposals or leave execution to the live safety gate."""
 
     @abstractmethod
     def _allocation_order(
@@ -319,26 +288,6 @@ class _BatteryPlanner(ABC):
         elif stamp - self._threshold_since >= _THRESHOLD_HOLD:
             self._ordinary = not self._ordinary
             self._threshold_since = None
-
-    def _reconcile(self, s: FleetSnapshot, emergency: bool, grid_active: bool) -> None:
-        if emergency or (self._grid_was_active and not grid_active):
-            self._grid_blocked_until = s.now + _GRID_RECOVERY
-        self._grid_was_active = grid_active
-        observed = tuple(
-            (
-                b.key,
-                b.mode,
-                b.max_charge_w,
-                b.max_discharge_w,
-                b.charge_cutoff,
-                b.discharge_cutoff,
-                b.grid_lease,
-            )
-            for b in s.batteries
-        )
-        if self._native_state and observed != self._native_state:
-            self._settle_until = s.now + _NATIVE_SETTLE
-        self._native_state = observed
 
     def _allocate(
         self,
@@ -404,65 +353,3 @@ class _BatteryPlanner(ABC):
             remaining -= watts
             active += 1
         return self._allocation_result(targets, ordered, result, discharge=discharge)
-
-    def _grid_targets(
-        self, s: FleetSnapshot, targets: tuple[Target, ...], net: float
-    ) -> tuple[tuple[Target, ...], str | None]:
-        if self._grid_blocked_until is not None and s.now < self._grid_blocked_until:
-            return targets, "grid_restart_hold"
-        if (
-            s.capacity_risk is not Risk.WITHIN_TARGET
-            or s.allowed_import_w is None
-            or not isfinite(s.allowed_import_w)
-        ):
-            return targets, "quarter_headroom_unavailable"
-        available = (
-            min(self._policy.operational_import_w, s.allowed_import_w) - max(0.0, net) - _HEADROOM_W
-        )
-        if self._site.charge_w is not None:
-            available = min(available, self._site.charge_w)
-        safe_end = s.off_peak_until - _EXPIRY_BUFFER
-        expiry = min(safe_end, s.now + _MAX_LEASE).replace(second=0, microsecond=0)
-        active = tuple(b for b in s.batteries if b.grid_lease is not None)
-        if len(active) > 1:
-            return targets, "multiple_grid_leases_unexpected"
-        candidates = active or tuple(sorted(s.batteries, key=lambda b: (b.soc, b.key)))
-        for b in candidates:
-            c = b.capabilities
-            soc_target = self._policy.grid_soc_target
-            if (
-                c.bounded_grid is None
-                or b.soc >= soc_target
-                or c.charge_soc is None
-                or not c.charge_soc.accepts(soc_target)
-            ):
-                continue
-            watts = _cap(
-                min(available, self._policy.unit_caps.get(b.key, UnitCaps()).charge_w), c.charge_w
-            )
-            lease = b.grid_lease
-            if lease is not None:
-                if not (
-                    lease.method == c.bounded_grid
-                    and lease.expires_at.utcoffset() is not None
-                    and s.now < lease.expires_at <= safe_end
-                    and 0 < lease.watts <= watts
-                    and b.charge_cutoff == soc_target
-                    and b.max_charge_w == lease.watts
-                    and all(
-                        unit.max_discharge_w == 0 and unit.ac.value <= IDLE_W
-                        for unit in s.batteries
-                    )
-                ):
-                    break  # Cancel and wait for confirmation instead of rewriting a live lease.
-            elif watts > 0 and expiry - s.now >= _MIN_LEASE:
-                lease = GridLease(c.bounded_grid, watts, expiry)
-            else:
-                continue
-            return tuple(
-                replace(t, charge_w=lease.watts, charge_cutoff=soc_target, grid=lease)
-                if t.key == b.key
-                else t
-                for t in targets
-            ), None
-        return targets, "bounded_grid_charge_unverified_or_no_headroom"

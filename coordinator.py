@@ -11,11 +11,9 @@ from zoneinfo import ZoneInfo
 
 from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
 from homeassistant.helpers.event import async_track_state_change_event, async_track_time_interval
-from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from .models.appliances import RECOVERY_OPTIONS, Recovery
 from .planning.battery import WINTER_PROFILE, ReserveSchedule, parse_winter_profile
 from .models.battery import (
     Battery,
@@ -34,13 +32,11 @@ from .const import (
 from .telemetry.collector import HemsTelemetry
 from .telemetry.marstek import NativeSettingChange
 from .models.telemetry import TelemetrySnapshot
-from .monitoring import SimulationMonitor
 from .control.executor import MarstekServiceAdapter, NativeExecutor
 from .control.manager import BatteryControlManager
 from .control.live import LiveControlPipeline
-from .planning.simulation import SimulationPipeline
 from .models.state import HemsState
-from .settings import NUMBERS, SHOW_NOTICES, BatteryPolicy, number_value
+from .settings import NUMBERS, BatteryPolicy, number_value
 from .control.top_up import OffPeakTopUp, TopUpFrame
 
 if TYPE_CHECKING:
@@ -61,14 +57,6 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
             local_tz=local_tz,
         )
         self.telemetry = HemsTelemetry(hass, entry.data, entry.options)
-        self.simulation = SimulationPipeline(
-            local_tz=local_tz, reserve_schedule=self.reserve_schedule,
-            policy=BatteryPolicy.from_options(entry.options),
-            recovery=Recovery.from_options(entry.options.get(RECOVERY_OPTIONS)),
-        )
-        self._ownership = Store[dict](hass, 1, f"{DOMAIN}.{entry.entry_id}.coordination")
-        self._storage_snapshot = self.simulation.storage_data()
-        self._storage_dirty = False
         permissions = BatteryControlManager.load_permissions(
             self.telemetry.marstek.names, entry.options
         )
@@ -97,7 +85,6 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
             state=lambda: self.data,
         )
         self._last_success: datetime | None = None
-        self.monitor = SimulationMonitor()
         self.last_battery_readbacks: dict[str, Battery] = {}
         self._native_setting_changes: deque[NativeSettingChange] = deque(
             maxlen=_RECENT_NATIVE_CHANGES
@@ -111,10 +98,9 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
         return parse_winter_profile(self.config_entry.options.get(WINTER_PROFILE))
 
     @callback
-    def update_simulation_options(self, options: dict[str, Any]) -> None:
-        """Update only HEMS options and the in-memory simulation; no service calls or reload."""
-        policy = BatteryPolicy.from_options(options)
-        recovery = Recovery.from_options(options.get(RECOVERY_OPTIONS))
+    def update_options(self, options: dict[str, Any]) -> None:
+        """Validate and apply HEMS policy options without reloading."""
+        BatteryPolicy.from_options(options)
         target = number_value(options, CAPACITY_TARGET)
         top_up_power = NUMBERS[TOP_UP_POWER].validate(number_value(options, TOP_UP_POWER))
         top_up_target = NUMBERS[TOP_UP_TARGET].validate(number_value(options, TOP_UP_TARGET))
@@ -122,7 +108,6 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
         if not self.hass.config_entries.async_update_entry(self.config_entry, options=options):
             return
         self._capacity.configure_target(target)
-        self.simulation.configure(policy, recovery)
         self.top_up.configure(top_up_power, target_soc=top_up_target)
         if self._scheduled is not None:
             self._scheduled.cancel()
@@ -137,19 +122,8 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
         self.refresh_snapshot()
 
     async def async_load_ownership(self) -> None:
-        """Restore records; current observations still need to revalidate ownership."""
-        stored = await self._ownership.async_load()
-        self.simulation.restore_ownership(stored)
-        self._storage_snapshot = self.simulation.storage_data()
-        if stored is not None and stored != self._storage_snapshot:
-            await self._ownership.async_save(self._storage_snapshot)
+        """Restore real native control records for reconciliation."""
         await self.native.async_load()
-
-    async def async_flush_ownership(self) -> None:
-        """Finish a queued integration-owned save before an entry reload."""
-        if self._storage_dirty:
-            await self._ownership.async_save(self._storage_snapshot)
-            self._storage_dirty = False
 
     @callback
     def start(self) -> None:
@@ -236,14 +210,6 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
             if battery.ac is not None and battery.soc is not None and battery.mode is not None:
                 self.last_battery_readbacks[battery.key] = battery
         pv = snapshot.measured_pv
-        simulation = self.simulation.observe(
-            now=now, meter=meter, assessment=assessment, fleet=fleet, loads=loads, pv=pv,
-        )
-        record = self.simulation.storage_data()
-        if self._storage_snapshot != record:
-            self._storage_snapshot = record
-            self._storage_dirty = True
-            self._ownership.async_delay_save(lambda: record, 10)
         if not self._stopped:
             self.battery_control.resume_saved_controls()
         live = self.live.observe(
@@ -252,13 +218,11 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
         )
         self.top_up.observe(TopUpFrame(now, fleet, meter.power, assessment, self.native.busy))
         data = HemsState(
-            meter=meter, capacity=assessment, simulation=simulation, live=live,
+            meter=meter, capacity=assessment, live=live,
             appliances=loads, fleet=fleet, measured_pv=pv, evaluated_at=now,
             last_success=self._last_success,
-            notices_visible=self.config_entry.options.get(SHOW_NOTICES, True),
             native_setting_changes=tuple(self._native_setting_changes),
         )
-        self.monitor.observe(data)
         if self.data != data:
             self.async_set_updated_data(data)
 

@@ -13,7 +13,6 @@ from ..const import (
 )
 from ..models.battery import IDLE_W, Strategy, WorkMode
 from ..planning.battery import WINTER_PROFILE, ReserveSchedule, parse_winter_profile
-from ..settings import SHOW_NOTICES
 from .permissions import NATIVE_PERMITS, Control, Permission
 
 if TYPE_CHECKING:
@@ -143,7 +142,7 @@ class BatteryControlManager:
         if self._native.active and any(
             options.get(key) != self._entry.options.get(key)
             for key in options.keys() | self._entry.options.keys()
-            if key not in {SHOW_NOTICES, TOP_UP_POWER, TOP_UP_TARGET,
+            if key not in {TOP_UP_POWER, TOP_UP_TARGET,
                            AUTOMATIC_MANAGEMENT, OFF_PEAK_TOP_UP}
         ):
             for key in tuple(self._native.armed):
@@ -259,7 +258,24 @@ class BatteryControlManager:
         return self._live.plan.strategy if self._native.active and self._live.plan else None
 
     @property
+    def battery_strategy_state(self) -> str:
+        """Report the current controller decision, including top-up ownership."""
+        if self._top_up.engaged:
+            if self._top_up.status == "Charging":
+                return "top_up"
+            if not self._top_up.enabled or self._top_up.status == "Releasing RS485 control":
+                return "releasing_top_up"
+            return "waiting"
+        if not self._native.active:
+            return "inactive"
+        if self._live.plan is None:
+            return "waiting"
+        return self._live.plan.strategy.value
+
+    @property
     def battery_control_status(self) -> str:
+        if self._top_up.engaged:
+            return self._top_up.status
         if self._native.needs_reconciliation:
             return "Check battery settings before restarting HEMS"
         if not self.discharge_managed:

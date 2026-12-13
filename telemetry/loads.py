@@ -58,7 +58,6 @@ class ApplianceTelemetry:
                 load=Load.WASHER,
                 operation=operation("washer_status", _WASHER),
                 power=read_number(state("washer_power"), POWER_UNITS),
-                # Available power or an operation-state sensor does not commission the buttons.
             ),
             Appliance(
                 load=Load.DISHWASHER, power=read_number(state("dishwasher_power"), POWER_UNITS)

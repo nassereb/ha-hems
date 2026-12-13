@@ -1,10 +1,10 @@
-"""Configuration and simulation constants."""
+"""Configuration and telemetry constants."""
 
 from dataclasses import dataclass
 from datetime import timedelta
 
 DOMAIN = "hems"
-MODE = "simulation"
+MODE = "monitoring"
 RECONCILE_INTERVAL = timedelta(seconds=5)
 METER_MAX_AGE = timedelta(seconds=20)
 CAPACITY_TARGET = "capacity_target_w"

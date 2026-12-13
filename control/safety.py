@@ -1,12 +1,10 @@
-"""Single safety gate for staged simulation proposals; deliberately no executor."""
+"""Final safety gate for live battery commands."""
 
 from collections.abc import Mapping
 from math import isfinite
 
 from ..models.battery import (
     DISCHARGE_STOP_TOLERANCE_W,
-    FLEET_LIMIT_W,
-    GRID_SOC,
     IDLE_W,
     SOLAR_SOC,
     UNIT_LIMIT_W,
@@ -14,42 +12,16 @@ from ..models.battery import (
     FleetSnapshot,
     Proposal,
     Setting,
-    SiteLimits,
     Target,
     WorkMode,
     underlying_net_demand,
 )
 from ..planning.capacity import Risk
 from .permissions import OWNER_CAPACITY_FLOOR_PCT, SOLAR_LIMIT_W, Control, Permission
-from ..settings import UnitCaps
-
-type GateResult = tuple[tuple[Proposal, ...], tuple[str, ...]]
 
 
 def _watts_ok(value: float | None) -> bool:
     return value is not None and isfinite(value) and value >= 0
-
-
-def _shape_ok(s: FleetSnapshot, targets: tuple[Target, ...]) -> bool:
-    charge = sum(t.charge_w for t in targets)
-    discharge = sum(t.discharge_w for t in targets)
-    return (
-        tuple(b.key for b in s.batteries) == tuple(t.key for t in targets)
-        and len({t.key for t in targets}) == len(targets)
-        and not (charge and discharge)
-        and max(charge, discharge) <= FLEET_LIMIT_W
-        and sum(t.grid is not None for t in targets) <= 1
-        and all(
-            0 <= t.charge_w <= UNIT_LIMIT_W
-            and 0 <= t.discharge_w <= UNIT_LIMIT_W
-            and 0 <= t.reserve <= 100
-            and (not t.charge_w or t.solar or t.grid is not None)
-            and (t.grid is None or (t.grid.watts == t.charge_w > 0 and not t.solar))
-            and (t.charge_cutoff is None or 0 <= t.charge_cutoff <= SOLAR_SOC)
-            and (t.discharge_cutoff is None or 0 <= t.discharge_cutoff <= t.reserve <= 100)
-            for t in targets
-        )
-    )
 
 
 def _limits_work(b: Battery) -> bool:
@@ -79,287 +51,6 @@ def _power_setting_ok(b: Battery, setting: Setting, watts: int, *, solar: bool =
 def _zeroed(b: Battery, setting: Setting) -> bool:
     observed = b.max_charge_w if setting is Setting.CHARGE_W else b.max_discharge_w
     return observed == 0 and _power_setting_ok(b, setting, 0)
-
-
-def stage(
-    s: FleetSnapshot,
-    site: SiteLimits,
-    targets: tuple[Target, ...],
-    *,
-    aligned: bool,
-    can_increase: bool,
-    grid_eligible: bool,
-    unit_caps: Mapping[str, UnitCaps] | None = None,
-) -> GateResult:
-    """Propose reductions before increases; never assume a proposal changed the readback."""
-    if not _shape_ok(s, targets):
-        return (), ("invalid_fleet_plan",)
-    caps_by_unit = unit_caps or {}
-    if any(
-        t.charge_w > caps_by_unit.get(t.key, UnitCaps()).charge_w
-        or t.discharge_w > caps_by_unit.get(t.key, UnitCaps()).discharge_w
-        for t in targets
-    ):
-        return (), ("invalid_fleet_plan",)
-    paired = tuple(zip(s.batteries, targets, strict=True))
-    stops = []
-    blocked: set[str] = set()
-    for b, t in paired:
-        if b.grid_lease is None:
-            continue
-        if (
-            b.grid_lease == t.grid
-            and grid_eligible
-            and t.charge_cutoff is not None
-            and b.charge_cutoff == t.charge_cutoff <= GRID_SOC
-            and b.soc is not None
-            and b.soc < t.charge_cutoff
-            and b.max_charge_w == b.grid_lease.watts
-            and b.grid_lease.expires_at.utcoffset() is not None
-            and s.now < b.grid_lease.expires_at
-            and aligned
-            and s.off_peak_until is not None
-            and b.grid_lease.expires_at <= s.off_peak_until
-            and site.charge_w is not None
-            and b.grid_lease.watts <= min(UNIT_LIMIT_W, site.charge_w)
-            and all(unit is b or _zeroed(unit, Setting.CHARGE_W) for unit in s.batteries)
-            and all(
-                _zeroed(unit, Setting.DISCHARGE_W)
-                and unit.ac is not None
-                and unit.ac.value <= IDLE_W
-                for unit in s.batteries
-            )
-        ):
-            continue
-        if b.capabilities.bounded_grid == b.grid_lease.method:
-            stops.append(Proposal(b.key, Setting.STOP_GRID, None))
-        else:
-            blocked.add("grid_stop_unverified")
-    if stops or blocked:
-        return tuple(stops), tuple(sorted(blocked | {"wait_for_grid_stop_readback"}))
-
-    charge_total = sum(t.charge_w for t in targets)
-    discharge_total = sum(t.discharge_w for t in targets)
-    if discharge_total and (site.discharge_w is None or discharge_total > site.discharge_w):
-        blocked.add("site_discharge_limit_unverified_or_exceeded")
-    if charge_total and (site.charge_w is None or charge_total > site.charge_w):
-        blocked.add("site_charge_limit_unverified_or_exceeded")
-    if not site.shared_p1 and sum(bool(t.charge_w or t.discharge_w) for t in targets) > 1:
-        blocked.add("shared_p1_coordination_unverified")
-
-    reductions = []
-    present_discharge = sum(b.max_discharge_w or 0 for b in s.batteries)
-    for b, t in paired:
-        for field, current, desired in (
-            (Setting.DISCHARGE_W, b.max_discharge_w, t.discharge_w),
-            # A bounded grid lease owns its own charge limit, not a free-standing write.
-            (Setting.CHARGE_W, b.max_charge_w, t.charge_w if t.grid is None else 0),
-        ):
-            if b.grid_lease is not None and field is Setting.CHARGE_W:
-                continue
-            if not _watts_ok(current) or current <= desired:
-                continue
-            if (
-                field is Setting.DISCHARGE_W
-                and discharge_total
-                and desired > 0
-                and s.capacity_risk not in {Risk.AT_RISK, Risk.UNAVOIDABLE}
-                and b.mode is WorkMode.SELF
-                and 0 < current - desired < 100
-                and current <= min(UNIT_LIMIT_W, caps_by_unit.get(b.key, UnitCaps()).discharge_w)
-                and site.discharge_w is not None
-                and present_discharge <= min(FLEET_LIMIT_W, site.discharge_w)
-            ):
-                continue  # Avoid ordinary small retunes without relaxing any verified ceiling.
-            if _power_setting_ok(b, field, desired):
-                reductions.append(Proposal(b.key, field, desired))
-            else:
-                blocked.add("zero_or_limit_behavior_unverified")
-    if reductions:
-        return tuple(reductions), tuple(sorted(blocked | {"wait_for_limit_readback"}))
-
-    # A verified increase in the native SOC floor curtails discharge, including after an override.
-    for b, t in paired:
-        c = b.capabilities
-        if (
-            not t.solar
-            and b.mode is WorkMode.SELF
-            and c.native_soc_limits
-            and c.charge_soc is not None
-            and c.charge_soc.accepts(GRID_SOC)
-            and b.charge_cutoff is not None
-            and b.charge_cutoff > GRID_SOC
-            and b.grid_lease is None
-            and _zeroed(b, Setting.CHARGE_W)
-            and b.ac is not None
-            and b.ac.value >= -IDLE_W
-        ):
-            return (Proposal(b.key, Setting.CHARGE_SOC, GRID_SOC),), tuple(sorted(blocked))
-        if (
-            t.discharge_cutoff is not None
-            and b.discharge_cutoff is not None
-            and t.discharge_cutoff > b.discharge_cutoff
-            and b.mode is WorkMode.SELF
-            and c.native_soc_limits
-            and c.effective_floor is not None
-            and t.discharge_cutoff >= c.effective_floor
-            and (
-                s.capacity_risk not in {Risk.AT_RISK, Risk.UNAVOIDABLE}
-                or b.discharge_cutoff < c.effective_floor
-            )
-            and c.discharge_soc is not None
-            and c.discharge_soc.accepts(t.discharge_cutoff)
-        ):
-            return (Proposal(b.key, Setting.DISCHARGE_SOC, t.discharge_cutoff),), tuple(
-                sorted(blocked)
-            )
-
-    if not (charge_total or discharge_total):
-        return (), tuple(sorted(blocked))
-    net = underlying_net_demand(s)
-    if (
-        charge_total
-        and any(t.solar for t in targets)
-        and (
-            net is None
-            or s.solar_w is None
-            or not isfinite(s.solar_w)
-            or charge_total > min(-net, s.solar_w)
-        )
-    ):
-        blocked.add("genuine_solar_surplus_unverified")
-    if s.capacity_risk in {Risk.STALE, Risk.METER_CONFLICT}:
-        blocked.add("capacity_inputs_unreliable")
-    if (
-        not aligned
-        or net is None
-        or any(
-            not _watts_ok(b.max_charge_w) or not _watts_ok(b.max_discharge_w) or b.mode is None
-            for b in s.batteries
-        )
-    ):
-        blocked.add("fleet_telemetry_incomplete")
-    if not can_increase:
-        blocked.add("settling_after_native_change")
-    if blocked:
-        return (), tuple(sorted(blocked))
-
-    opposing = Setting.CHARGE_W if discharge_total else Setting.DISCHARGE_W
-    if any(not _zeroed(b, opposing) for b in s.batteries):
-        return (), ("opposing_direction_not_verified_off",)
-    if any(
-        (b.ac.value < -IDLE_W if discharge_total else b.ac.value > IDLE_W)
-        or abs(b.ac.value) > UNIT_LIMIT_W
-        for b in s.batteries
-    ):
-        return (), ("wait_for_ac_power_readback",)
-
-    # Even non-target batteries count toward the ceiling until their configured caps are read back.
-    current_field = "max_discharge_w" if discharge_total else "max_charge_w"
-    cap = min(FLEET_LIMIT_W, site.discharge_w if discharge_total else site.charge_w)
-    present = sum(getattr(b, current_field) for b in s.batteries)
-    ordered = sorted(
-        paired,
-        key=lambda pair: ((-1 if discharge_total else 1) * (pair[0].soc or 0), pair[0].key),
-    )
-    for b, t in ordered:
-        requested = t.discharge_w or t.charge_w
-        if not requested:
-            continue
-        c = b.capabilities
-        previous = getattr(b, current_field)
-        if present - previous + requested > cap:
-            blocked.add("aggregate_readback_limit")
-            continue
-        if b.mode is not WorkMode.SELF and b.grid_lease is None:
-            if (
-                c.self_mode
-                and c.safe_self_transition
-                and c.limits_across_modes
-                and c.self_limits
-                and _zeroed(b, Setting.CHARGE_W)
-                and _zeroed(b, Setting.DISCHARGE_W)
-                and abs(b.ac.value) <= IDLE_W
-            ):
-                return (Proposal(b.key, Setting.MODE, WorkMode.SELF),), tuple(sorted(blocked))
-            blocked.add("native_mode_transition_unverified")
-            continue
-        if any(other.key != b.key and other.mode is not WorkMode.SELF for other in s.batteries):
-            blocked.add("other_native_modes_not_reconciled")
-            continue
-        if t.discharge_w:
-            if not (
-                _power_setting_ok(b, Setting.DISCHARGE_W, requested)
-                and c.effective_floor is not None
-                and b.soc is not None
-                and max(t.reserve, c.effective_floor) < b.soc <= 100
-            ):
-                blocked.add("discharge_limits_or_soc_floor_unverified")
-                continue
-            if (
-                not c.native_soc_limits
-                or b.discharge_cutoff is None
-                or t.discharge_cutoff is None
-                or c.discharge_soc is None
-                or not c.discharge_soc.accepts(t.discharge_cutoff)
-                or t.discharge_cutoff < c.effective_floor
-            ):
-                blocked.add("discharge_cutoff_unverified")
-                continue
-            if b.discharge_cutoff != t.discharge_cutoff:
-                return (Proposal(b.key, Setting.DISCHARGE_SOC, t.discharge_cutoff),), tuple(
-                    sorted(blocked)
-                )
-            if b.max_discharge_w != requested and (
-                not b.max_discharge_w
-                or requested - b.max_discharge_w >= 100
-                or s.capacity_risk in {Risk.AT_RISK, Risk.UNAVOIDABLE}
-            ):
-                return (Proposal(b.key, Setting.DISCHARGE_W, requested),), tuple(sorted(blocked))
-            continue
-
-        if not (
-            _power_setting_ok(b, Setting.CHARGE_W, requested)
-            and c.native_soc_limits
-            and c.charge_soc is not None
-            and t.charge_cutoff is not None
-            and c.charge_soc.accepts(t.charge_cutoff)
-            and b.soc is not None
-            and 0 <= b.soc < t.charge_cutoff
-            and b.charge_cutoff is not None
-        ):
-            blocked.add("charge_limits_or_soc_stop_unverified")
-            continue
-        if t.grid is not None:
-            if not (
-                grid_eligible
-                and c.bounded_grid == t.grid.method
-                and c.limits_across_modes
-                and t.charge_cutoff <= GRID_SOC
-                and s.off_peak_until is not None
-                and t.grid.expires_at.utcoffset() is not None
-                and s.now < t.grid.expires_at <= s.off_peak_until
-            ):
-                blocked.add("grid_window_or_interlock_unverified")
-                continue
-            if b.grid_lease is not None:
-                continue
-            if not all(
-                _zeroed(unit, Setting.CHARGE_W) and abs(unit.ac.value) <= IDLE_W
-                for unit in s.batteries
-            ):
-                blocked.add("wait_for_grid_start_readback")
-                continue
-        elif not (t.solar and c.solar_only):
-            blocked.add("solar_only_operation_unverified")
-            continue
-        if b.charge_cutoff != t.charge_cutoff:
-            return (Proposal(b.key, Setting.CHARGE_SOC, t.charge_cutoff),), tuple(sorted(blocked))
-        if t.grid is not None:
-            return (Proposal(b.key, Setting.START_GRID, t.grid),), tuple(sorted(blocked))
-        if b.max_charge_w != requested:
-            return (Proposal(b.key, Setting.CHARGE_W, requested),), tuple(sorted(blocked))
-    return (), tuple(sorted(blocked))
 
 
 _EMERGENCY = {Risk.AT_RISK, Risk.UNAVOIDABLE}
