@@ -13,24 +13,80 @@ The **Battery strategy** sensor is enabled by default. Its unique ID ends in
 Delete obsolete entities manually from Home Assistant's entity registry and update
 dashboards or automations that referenced them.
 
-| Strategy | Meaning |
-| --- | --- |
-| Native self consumption | Allow battery support for sustained household demand. |
-| Preserve charge | Retain energy or wait for sustained demand. |
-| Solar capture | Leave solar charging to the native battery controller, within approved limits. |
-| Capacity protection | Plan battery support to reduce quarter-hour import. |
-| Off-peak top-up | The top-up controller is charging. |
-| Releasing top-up control | The top-up controller is handing back control. |
-| Waiting | A controller is preparing or waiting for readings. |
-| Inactive | HEMS has no active battery control authority. |
-| Not configured / Degraded | Configuration or usable readings are missing. |
+| Strategy | Raw sensor state | Meaning |
+| --- | --- | --- |
+| Native self consumption | `self_consumption` | Allow battery support for sustained household demand. |
+| Preserve charge | `preserve` | Retain energy or wait for sustained demand. |
+| Solar capture | `solar` | Leave solar charging to the native battery controller, within approved limits. |
+| Capacity protection | `capacity` | Plan battery support to reduce quarter-hour import. |
+| Off-peak top-up | `top_up` | The top-up controller has confirmed charging. |
+| Releasing top-up control | `releasing_top_up` | The top-up controller is handing back control. |
+| Waiting | `waiting` | A controller is preparing or waiting for readings. |
+| Inactive | `inactive` | HEMS has no active battery control authority. |
+| Batteries not configured | `not_configured` | The active planner has no batteries to evaluate. |
+| Insufficient or conflicting measurements | `degraded` | Readings or measured battery flows do not meet the planner's checks. |
 
 The strategy is a controller decision, not proof of delivered power. Its attributes
 include the decision reason, top-up status, live planned targets, blockers, and
 actual battery readbacks. Top-up ownership takes priority over discharge strategy.
 
-## Monitor: understand what is happening
+Home Assistant can display the translated label while Developer Tools and
+templates show the raw state. For example, `preserve` means **Preserve charge**.
+An enabled top-up switch can still be waiting without owning control. In that
+case, the strategy follows native control, or shows `inactive` if none is armed;
+check the top-up switch's status attribute for its waiting reason.
 
+Read [how HEMS works](#how-hems-works), [everyday controls](#everyday-controls),
+or [setup and updates](#setup-and-updates).
+
+## How HEMS works
+
+HEMS reads measurements, forecasts the quarter-hour result, and evaluates the
+controls you enabled. The native battery controller determines actual power
+within the permitted settings. Measured power feeds the next evaluation.
+
+```mermaid
+flowchart LR
+    Home["Home energy measurements"] --> HEMS["HEMS<br/>Understand demand and choose battery use"]
+    HEMS --> Battery["Batteries<br/>Store energy or supply the home"]
+    Battery --> Home
+    HEMS --> Status["Home Assistant<br/>Show the decision and actual power"]
+```
+
+Monitoring continues when controls are off. Appliance readings are optional
+observations; HEMS does not pause or resume appliances. While top-up owns battery
+control or is releasing it, native discharge commands wait.
+
+### What HEMS tries to achieve
+
+Battery decisions balance peak protection, solar capture, household support,
+and keeping energy for later. All actions depend on enabled controls, usable
+readings, battery reserves, and power limits.
+
+```mermaid
+flowchart TD
+    HEMS["HEMS chooses how to use battery energy"]
+    HEMS -->|Import peak needs support| Peak["Protect the quarter-hour target"]
+    HEMS -->|Solar surplus| Solar["Capture solar energy"]
+    HEMS -->|Sustained household demand| Supply["Help supply the home"]
+    HEMS -->|Energy should be kept| Preserve["Preserve charge"]
+```
+
+Peak protection takes priority over ordinary household support and solar capture.
+Off-peak top-up is a separate charging process, described below.
+
+Before a live plan exists, the sensor reports `waiting`; an active planner with
+no configured batteries reports `not_configured`. Peak support already owned by
+HEMS can be retained or reduced after the forecast recovers. Turning off capacity
+protection removes that path from the planner.
+
+Ordinary demand includes the support already supplied by batteries: HEMS adds
+measured battery discharge back to grid import, and subtracts battery charging.
+For example, **800 W grid import + 500 W battery discharge = 1,300 W net household
+demand**. Solar remains included in that net figure. This prevents battery support
+from making the house appear to need less support on the next evaluation.
+
+## Monitor: understand what is happening
 
 HEMS reads entities already available in Home Assistant:
 
@@ -113,28 +169,13 @@ up to 500 W; it does not force the battery to deliver exactly 500 W. The native
 battery controller determines actual power.
 
 ```mermaid
-sequenceDiagram
-    participant C as HemsCoordinator
-    participant P as LiveBatteryPlanner
-    participant G as LiveControlPipeline
-    participant E as NativeExecutor
-    participant HA as Home Assistant / battery
-
-    C->>P: Evaluate current readings
-    P-->>C: Desired battery targets
-    C->>G: Check targets against permissions and limits
-    Note over G: Uses safety.live_stage()
-    G-->>E: Allowed change, or no change
-    opt A change is allowed
-        E->>C: Request fresh readings and recheck the change
-        E->>HA: Apply setting through MarstekServiceAdapter
-        HA-->>E: Fresh setting readback
-        Note over E: Confirm the result or disarm on uncertainty
-    end
+flowchart LR
+    Decision["Strategy<br/>What HEMS decides"] --> Setting["Confirmed setting<br/>What the battery has accepted"]
+    Setting --> Power["Measured power<br/>What the battery actually delivers"]
 ```
 
-This diagram simplifies the calls: `LiveControlPipeline` owns the planner and
-the executor calls back into its safety gate through the coordinator.
+These are three different observations. A discharge limit permits power up to
+that limit; measured power tells you how much the battery is actually supplying.
 
 The executor records an intended command before sending it, rechecks conditions,
 and waits for fresh readback. An uncertain command requires reconciliation; it
@@ -163,8 +204,8 @@ If battery support is insufficient, HEMS may still exceed the target.
 
 | Situation | Battery decision, subject to reserves and limits |
 | --- | --- |
-| Total demand stays above 550 W for 20 seconds, forecast within target | Allow ordinary discharge. |
-| Total demand stays below 450 W for 20 seconds | End ordinary discharge. |
+| Total demand stays at or above 550 W for 20 seconds, forecast within target | Allow ordinary discharge. |
+| Total demand stays at or below 450 W for 20 seconds | End ordinary discharge. |
 | Quarter-hour forecast exceeds the target | Request peak protection discharge. |
 | Measured solar surplus | Allow solar charging. |
 | Off-peak top-up enabled and eligible | Charge toward the configured top-up target if there is import headroom. |
@@ -251,15 +292,20 @@ Its current rules are:
 - Requires the expected controls on all three batteries, an idle eligible fleet,
   reliable readings, and enough quarter-hour import headroom.
 
-```text
-Top-up enabled + within its time window + batteries ready + import headroom
-                                  |
-                                  v
-                Charge the lowest battery for one step
-                                  |
-                                  v
-                     Reassess before continuing
+```mermaid
+flowchart LR
+    Check["Off-peak time<br/>and room to charge?"] -->|Yes| Charge["Charge the lowest battery<br/>one small step"]
+    Charge --> Reassess["Stop the step and reassess"]
+    Reassess --> Check
+    Check -->|No| Wait["Wait"]
+    Wait --> Check
 ```
+
+Charging also requires the switch to be enabled, batteries to be ready, and a
+battery below the target charge. HEMS watches conditions throughout each step.
+Turning top-up off stops the active step and releases control. A fault can block
+further top-up until it is inspected. The **Off-peak battery top-up** switch attributes give
+the detailed status when the strategy sensor reports `waiting`.
 
 The time window is currently defined in code. The meter's tariff
 register does not prove that these hours match your electricity contract.
@@ -291,7 +337,7 @@ Start with these entities; the display language and any custom names may differ.
 | **Grid import power / Grid export power** | What is happening at the meter now? |
 | **Battery discharging power / Battery charging power** | Are the batteries actually supplying or absorbing power? |
 
-**A proposed action, a confirmed setting, and measured power are different things.**
+**A strategy decision, a confirmed setting, and measured power are different things.**
 For example, a confirmed discharge cap without measured discharge means the
 setting was accepted, but the battery is not yet observed supplying that power.
 The **Verified discharge capacity** sensor describes the approved envelope for
@@ -324,10 +370,13 @@ Marstek entities are resolved from selected devices and registry metadata.
 If you rename a configured meter, solar, or appliance entity, check its HEMS
 selection afterward: those mappings are stored as entity-ID strings. Marstek
 bindings are discovered again at integration setup. HEMS's own entity unique IDs
-are stable across the refactors described by this repository.
+identify each output independently of its display name. The live strategy has
+its own unique ID, ending in `_live_battery_strategy`.
 
-Retired HEMS sensors and their unused source selections are removed automatically
-on update. Entities belonging to other integrations are left in place.
+The removed strategy and load-coordination outputs need manual registry and
+dashboard cleanup if they are still present. Startup cleanup covers only the
+older duplicate meter outputs and former car-monitoring bindings/entities;
+entities belonging to other integrations are left in place.
 
 ### Install or update through Marketplace
 
