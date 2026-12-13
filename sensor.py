@@ -1,7 +1,7 @@
 """Read-only simulation diagnostics and meter telemetry."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 
 from homeassistant.components.sensor import (
@@ -13,6 +13,7 @@ from homeassistant.components.sensor import (
 from homeassistant.const import EntityCategory, UnitOfEnergy, UnitOfPower, UnitOfTime
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -76,6 +77,18 @@ def _fleet_soc(state: HemsState) -> float | None:
     return sum(b.soc for b in state.fleet) / len(state.fleet)  # Three equal 5.12 kWh ratings.
 
 
+# These expose troubleshooting details and intermediate calculations rather
+# than everyday operating information.
+OPTIONAL_DIAGNOSTICS = frozenset({
+    "verified_discharge",
+    "battery_strategy", "load_coordination", "underlying_net_demand",
+    "quarter_energy_source", "elapsed_average",
+    "quarter_demand_so_far", "remaining_allowed_average",
+    "quarter_import_low", "quarter_import_high", "quarter_budget",
+    "remaining_budget", "remaining_quarter", "elapsed_quarter", "last_success",
+})
+
+
 SENSORS = (
     HemsSensorDescription(
         key="mode",
@@ -95,14 +108,6 @@ SENSORS = (
         device_class=SensorDeviceClass.ENUM,
         options=["ready", "degraded"],
         value=lambda s: "ready" if s.meter_ready else "degraded",
-    ),
-    HemsSensorDescription(
-        key="grid_power",
-        translation_key="grid_power",
-        device_class=SensorDeviceClass.POWER,
-        native_unit_of_measurement=UnitOfPower.WATT,
-        state_class=SensorStateClass.MEASUREMENT,
-        value=lambda s: s.meter.power.value if s.meter.power else None,
     ),
     _power_metric("grid_import", lambda s: max(0, s.meter.power.value) if s.meter.power else None),
     _power_metric("grid_export", lambda s: max(0, -s.meter.power.value) if s.meter.power else None),
@@ -139,18 +144,6 @@ SENSORS = (
         value=lambda s: s.live.authorized_discharge_w,
     ),
     HemsSensorDescription(
-        key="import_energy",
-        translation_key="import_energy",
-        device_class=SensorDeviceClass.ENERGY,
-        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
-        value=lambda s: s.meter.imported_energy.value if s.meter.imported_energy else None,
-    ),
-    HemsSensorDescription(
-        key="tariff_register",
-        translation_key="tariff_register",
-        value=lambda s: s.meter.tariff_register.value if s.meter.tariff_register else None,
-    ),
-    HemsSensorDescription(
         key="battery_strategy",
         translation_key="battery_strategy",
         device_class=SensorDeviceClass.ENUM,
@@ -184,11 +177,9 @@ SENSORS = (
         options=list(EnergySource),
         value=lambda s: s.capacity.evidence.source if s.capacity.evidence else None,
     ),
-    _capacity_metric("capacity_target", lambda c: c.target_w),
     _capacity_metric("elapsed_average", lambda c: c.elapsed_average_w),
     _capacity_metric("quarter_demand_so_far", lambda c: c.quarter_demand_so_far_w),
     _capacity_metric("predicted_quarter_average", lambda c: c.predicted_final_w, history=True),
-    _capacity_metric("monthly_peak", lambda c: c.monthly_peak_w, history=True),
     _capacity_metric("required_reduction", lambda c: c.required_reduction_w),
     _capacity_metric("remaining_allowed_average", lambda c: c.remaining_allowed_average_w),
     _capacity_metric(
@@ -229,11 +220,33 @@ SENSORS = (
     ),
 )
 
+# Keep unique IDs stable so existing dashboards and explicit user choices survive.
+# Disabling an output entity never disables collection of its source measurement.
+SENSORS = tuple(
+    replace(
+        description,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+    )
+    if description.key in OPTIONAL_DIAGNOSTICS else description
+    for description in SENSORS
+)
+
 
 async def async_setup_entry(
     hass: HomeAssistant, entry: HemsConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
     """Expose the simulation state as read-only sensors."""
+    # Remove retired copies on upgrade, including previously disabled entities.
+    # Match only this entry's HEMS sensor outputs, never the source meter entities.
+    registry = er.async_get(hass)
+    retired_ids = {
+        f"{entry.entry_id}_{key}"
+        for key in ("grid_power", "import_energy", "tariff_register", "monthly_peak", "capacity_target")
+    }
+    for entity in er.async_entries_for_config_entry(registry, entry.entry_id):
+        if entity.domain == "sensor" and entity.platform == DOMAIN and entity.unique_id in retired_ids:
+            registry.async_remove(entity.entity_id)
     async_add_entities(HemsSensor(entry, description) for description in SENSORS)
     async_add_entities([SimulationSampleSensor(entry)])
 

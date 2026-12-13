@@ -211,9 +211,6 @@
       },
       "underlying_net_demand": { "name": "Net demand before battery compensation" },
       "load_coordination": { "name": "Load coordination (simulation)" },
-      "grid_power": { "name": "Grid power" },
-      "import_energy": { "name": "Meter import total" },
-      "tariff_register": { "name": "Meter tariff register" },
       "capacity_status": {
         "name": "Capacity risk",
         "state": {
@@ -229,11 +226,9 @@
         "name": "Quarter energy source",
         "state": { "import_counter": "Import counter", "native_demand": "Native demand" }
       },
-      "capacity_target": { "name": "Capacity target" },
       "elapsed_average": { "name": "Elapsed quarter average estimate" },
       "quarter_demand_so_far": { "name": "Quarter demand so far estimate" },
       "predicted_quarter_average": { "name": "Predicted final quarter average" },
-      "monthly_peak": { "name": "Meter monthly peak" },
       "required_reduction": { "name": "Estimated required power reduction" },
       "remaining_allowed_average": { "name": "Remaining allowed average import" },
       "quarter_import_low": { "name": "Quarter import lower estimate" },

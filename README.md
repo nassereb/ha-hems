@@ -50,6 +50,28 @@ invalid readings stay unavailable; HEMS does not replace them with zero.
 HEMS reacts to changes in the selected entities and reassesses every five
 seconds. That timer checks freshness; it does not poll the hardware itself.
 
+#### Which sensors do I need?
+
+Setup requires just two meter inputs: **Grid power** and **Total electricity
+imported**. The import counter measures energy used during each quarter-hour;
+keep that source configured. Native demand, monthly peak, and tariff readings
+are optional. Solar and appliance observations are optional too.
+
+HEMS does not create copies of grid power, total imported energy, meter tariff,
+monthly peak, or the capacity target. Read the original meter entities and use
+the editable quarter-hour import target instead. Upgrading removes these five
+retired HEMS entities; update any dashboards or automations that referenced them.
+Their original meter inputs and the target setting remain available.
+
+HEMS enables the main operating status, power, battery charge, capacity risk,
+forecast, and required reduction sensors by default. Simulation details and
+intermediate quarter-hour calculations are optional
+diagnostics, disabled by default for new entities. Enable any you need from
+**Settings → Devices & services → HEMS → Entities**.
+
+The remaining diagnostic entities retain their enabled state after an upgrade,
+so disable unwanted HEMS diagnostics there once.
+
 #### What is a quarter-hour peak?
 
 The **Quarter-hour import target** tells HEMS the average grid import you want
