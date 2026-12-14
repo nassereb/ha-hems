@@ -99,7 +99,7 @@ class BatteryPlannerTests(unittest.TestCase):
             plan = planner.observe(frame)
         self.assertEqual(plan.strategy, Strategy.SELF_CONSUMPTION)
         self.assertEqual({t.key: t.discharge_w for t in plan.targets},
-                         {'low': 0, 'high': 800, 'other': 0})
+                         {'low': 0, 'high': 800, 'other': 200})
         permissions = {b.key: PROOF for b in frame.batteries}
         armed = {b.key: ARMED['battery'] for b in frame.batteries}
         self.assertEqual(
@@ -114,6 +114,70 @@ class BatteryPlannerTests(unittest.TestCase):
             live_stage(frame, plan.targets, permissions, armed, {}, set(),
                        ordinary_reserve=20),
             (Proposal('high', Setting.DISCHARGE_W, 800), Control.DISCHARGE))
+
+    def ordinary_plan(self, demand, *, site=SITE, policy=BatteryPolicy(), batteries=None):
+        planner = LiveBatteryPlanner(local_tz=NOW.tzinfo, site=site, policy=policy)
+        planner.winter_preservation = False
+        frame = replace(FRAME, capacity_risk=Risk.WITHIN_TARGET,
+                        grid=Reading(demand, NOW), batteries=batteries or (
+                            replace(UNIT, key='low', soc=25),
+                            replace(UNIT, key='high', soc=49),
+                            replace(UNIT, key='middle', soc=45)))
+        for seconds in (0, 10, 20):
+            plan = planner.observe(fresh(frame, NOW + timedelta(seconds=seconds)))
+        self.assertEqual(plan.strategy, Strategy.SELF_CONSUMPTION)
+        return {t.key: t.discharge_w for t in plan.targets}
+
+    def test_self_consumption_adds_200_watts_once_across_the_fleet(self):
+        for demand, expected in (
+            (600, (800, 0, 0)), (800, (800, 200, 0)),
+            (801, (800, 201, 0)), (1000, (800, 400, 0)),
+            (1200, (800, 600, 0)), (1600, (800, 800, 200)),
+            (1601, (800, 800, 201)), (1900, (800, 800, 500)),
+            (3000, (800, 800, 800)),
+        ):
+            with self.subTest(demand=demand):
+                targets = self.ordinary_plan(demand)
+                self.assertEqual(tuple(targets[key] for key in ('high', 'middle', 'low')), expected)
+
+    def test_native_self_consumption_preserves_combined_site_limit(self):
+        targets = self.ordinary_plan(1200, site=replace(SITE, discharge_w=1300))
+        self.assertEqual(targets, {'high': 800, 'middle': 500, 'low': 0})
+
+    def test_native_self_consumption_uses_configured_and_native_unit_limits(self):
+        policy = BatteryPolicy(unit_caps={'high': UnitCaps(discharge_w=600)})
+        targets = self.ordinary_plan(700, policy=policy)
+        self.assertEqual(targets, {'high': 600, 'middle': 300, 'low': 0})
+        batteries = (replace(UNIT, key='high', soc=49, capabilities=replace(
+            UNIT.capabilities, discharge_w=NativeRange(0, 650, 50))),
+            replace(UNIT, key='middle', soc=45))
+        self.assertEqual(self.ordinary_plan(700, batteries=batteries),
+                         {'high': 650, 'middle': 250})
+
+    def test_native_self_consumption_respects_reserves_and_unarmed_units(self):
+        batteries = (replace(UNIT, key='highest', soc=90),
+                     replace(UNIT, key='eligible', soc=49),
+                     replace(UNIT, key='empty', soc=10, capabilities=replace(
+                         UNIT.capabilities, manufacturer_floor=10)))
+        policy = BatteryPolicy(unit_caps={'highest': UnitCaps(discharge_w=0)})
+        self.assertEqual(self.ordinary_plan(1200, batteries=batteries, policy=policy),
+                         {'highest': 0, 'eligible': 800, 'empty': 0})
+
+    def test_native_self_consumption_keeps_one_battery_without_parallel_permission(self):
+        targets = self.ordinary_plan(1200, site=replace(SITE, shared_p1=False))
+        self.assertEqual(targets, {'high': 800, 'middle': 0, 'low': 0})
+
+    def test_no_headroom_without_positive_net_demand_during_stop_hold(self):
+        planner = self.planner(LiveBatteryPlanner)
+        planner.winter_preservation = False
+        frame = replace(FRAME, capacity_risk=Risk.WITHIN_TARGET, grid=Reading(600, NOW))
+        for seconds in (0, 10, 20):
+            planner.observe(fresh(frame, NOW + timedelta(seconds=seconds)))
+        for seconds, demand in ((30, 0), (40, -100)):
+            frame = replace(frame, grid=Reading(demand, NOW))
+            plan = planner.observe(fresh(frame, NOW + timedelta(seconds=seconds)))
+            self.assertEqual(plan.strategy, Strategy.SELF_CONSUMPTION)
+            self.assertTrue(all(t.discharge_w == 0 for t in plan.targets))
 
     def test_ordinary_discharge_stops_after_low_demand_hold(self):
         high = replace(FRAME, capacity_risk=Risk.WITHIN_TARGET, grid=Reading(2778, NOW))

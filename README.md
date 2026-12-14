@@ -178,6 +178,16 @@ HEMS normally adjusts native battery limits. A limit of 500 W allows discharge
 up to 500 W; it does not force the battery to deliver exactly 500 W. The native
 battery controller determines actual power.
 
+For **Native self consumption**, HEMS allocates household demand plus **200 W of
+headroom across the fleet**, preferring batteries with higher charge levels.
+Marstek regulates actual output within those limits. For example, with 800 W per
+battery and sufficient site allowance, 600 W demand allows one battery up to
+800 W; 1,200 W demand allows 800 W from one and 600 W from another. The headroom
+is a fixed fleet-wide allowance. Native and configured unit limits, combined
+site limits, reserves, and the ordinary discharge activation threshold still
+apply. No headroom is added when net demand is zero or negative, or to capacity
+protection or solar charging plans.
+
 ```mermaid
 flowchart LR
     Decision["Strategy<br/>What HEMS decides"] --> Setting["Confirmed setting<br/>What the battery has accepted"]

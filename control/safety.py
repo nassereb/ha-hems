@@ -7,6 +7,7 @@ from ..models.battery import (
     DISCHARGE_STOP_TOLERANCE_W,
     IDLE_W,
     SOLAR_SOC,
+    SELF_CONSUMPTION_HEADROOM_W,
     UNIT_LIMIT_W,
     Battery,
     FleetSnapshot,
@@ -247,9 +248,11 @@ def live_stage(
                     c.discharge_w.below(min(discharge_target, available_discharge)) or 0
                 )
                 if b.key in parallel_owners and discharge_target > discharge:
-                    # Do not add a cap against headroom already reserved for another battery.
+                    # Ordinary discharge has one fleet-wide headroom allowance;
+                    # peer caps already reserve part of that budget.
+                    headroom = 0 if emergency else SELF_CONSUMPTION_HEADROOM_W
                     discharge_target = (
-                        c.discharge_w.below(min(discharge_target, max(discharge, net - peer_caps)))
+                        c.discharge_w.below(min(discharge_target, max(discharge, net + headroom - peer_caps)))
                         or 0
                     )
             if (

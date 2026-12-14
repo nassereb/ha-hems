@@ -11,6 +11,7 @@ from ..models.battery import (
     GRID_SOC,
     IDLE_W,
     SOLAR_SOC,
+    SELF_CONSUMPTION_HEADROOM_W,
     UNIT_LIMIT_W,
     Battery,
     BatteryPlan,
@@ -212,7 +213,10 @@ class _BatteryPlanner(ABC):
             targets = self._allocate(s, targets, min(-net, s.solar_w) - _HEADROOM_W)
         elif self._ordinary:
             strategy = Strategy.SELF_CONSUMPTION
-            targets = self._allocate(s, targets, max(0, net), discharge=True)
+            targets = self._allocate(
+                s, targets, net + SELF_CONSUMPTION_HEADROOM_W if net > 0 else 0,
+                discharge=True,
+            )
         else:
             strategy = Strategy.PRESERVE
 

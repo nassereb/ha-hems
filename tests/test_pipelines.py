@@ -200,6 +200,67 @@ class LivePipelineTests(unittest.TestCase):
             Proposal("battery", Setting.DISCHARGE_W, 800), Control.DISCHARGE,
         ))
 
+    def test_self_consumption_dispatches_and_keeps_fleet_headroom_at_zero_grid_import(self):
+        keys = ('high', 'middle', 'low')
+        proof = replace(PROOF, owner_parallel_cap=True, site_discharge_w=2400)
+        self.pipeline = LiveControlPipeline(
+            local_tz=UTC, reserve_schedule=DEFAULT_WINTER, options=lambda: self.options,
+            permissions={key: proof for key in keys})
+        self.executor = executor({key: ARMED['battery'] for key in keys})
+        fleet = tuple(replace(UNIT, key=key, soc=soc) for key, soc in zip(keys, (95, 90, 85)))
+
+        def observe(seconds, demand, fleet):
+            now = NOW + timedelta(seconds=seconds)
+            capacity = assessment(Risk.WITHIN_TARGET, predicted=1200)
+            frame = self.frame(
+                now=now, capacity=replace(capacity, evidence=replace(capacity.evidence, as_of=now)),
+                grid=Reading(demand - sum(b.ac.value for b in fleet), now),
+                fleet=tuple(replace(b, ac=Reading(b.ac.value, now)) for b in fleet))
+            result = self.pipeline.observe(frame, self.executor, TOP_UP)
+            return result.plan, self.pipeline.candidate(frame, self.executor, top_up_engaged=False)
+
+        for seconds in (0, 10, 20):
+            plan, candidate = observe(seconds, 1200, fleet)
+        self.assertEqual([t.discharge_w for t in plan.targets], [800, 600, 0])
+        self.assertEqual(candidate, (Proposal('high', Setting.DISCHARGE_W, 800), Control.DISCHARGE))
+        fleet = (replace(fleet[0], max_discharge_w=800, ac=Reading(800, NOW)), *fleet[1:])
+        plan, candidate = observe(30, 1200, fleet)
+        self.assertEqual(candidate, (Proposal('middle', Setting.DISCHARGE_W, 600), Control.DISCHARGE))
+        fleet = (fleet[0], replace(fleet[1], max_discharge_w=600, ac=Reading(400, NOW)), fleet[2])
+        plan, candidate = observe(40, 1200, fleet)
+        self.assertEqual([t.discharge_w for t in plan.targets], [800, 600, 0])
+        self.assertIsNone(candidate)  # Zero grid import must not remove enabled caps.
+        fleet = (replace(fleet[0], ac=Reading(600, NOW)),
+                 replace(fleet[1], ac=Reading(0, NOW)), fleet[2])
+        plan, candidate = observe(50, 600, fleet)
+        self.assertEqual([t.discharge_w for t in plan.targets], [800, 0, 0])
+        self.assertEqual(candidate, (Proposal('middle', Setting.DISCHARGE_W, 0), Control.DISCHARGE))
+
+    def test_peak_support_still_limits_parallel_caps_to_calculated_demand(self):
+        proof = replace(PROOF, owner_parallel_cap=True, site_discharge_w=2400)
+        first = replace(UNIT, max_discharge_w=800, ac=Reading(800, NOW))
+        second = replace(UNIT, key='second')
+        frame = replace(FRAME, batteries=(first, second), grid=Reading(400, NOW))
+        targets = (Target('battery', 10, discharge_w=800), Target('second', 10, discharge_w=800))
+        self.assertEqual(live_stage(
+            frame, targets, {'battery': proof, 'second': proof},
+            {'battery': ARMED['battery'], 'second': ARMED['battery']}, {}, set(),
+            ordinary_reserve=70),
+            (Proposal('second', Setting.DISCHARGE_W, 400), Control.CAPACITY))
+
+    def test_safety_gate_does_not_add_headroom_per_parallel_battery(self):
+        proof = replace(PROOF, owner_parallel_cap=True, site_discharge_w=2400)
+        first = replace(UNIT, max_discharge_w=800, ac=Reading(800, NOW))
+        second = replace(UNIT, key='second')
+        frame = replace(FRAME, capacity_risk=Risk.WITHIN_TARGET,
+                        batteries=(first, second), grid=Reading(400, NOW))
+        targets = (Target('battery', 70, discharge_w=800), Target('second', 70, discharge_w=800))
+        self.assertEqual(live_stage(
+            frame, targets, {'battery': proof, 'second': proof},
+            {'battery': ARMED['battery'], 'second': ARMED['battery']}, {}, set(),
+            ordinary_reserve=70),
+            (Proposal('second', Setting.DISCHARGE_W, 600), Control.DISCHARGE))
+
     def test_capability_proof_does_not_mutate_raw_telemetry(self):
         frame = self.frame()
         self.assertFalse(UNIT.capabilities.self_limits)
