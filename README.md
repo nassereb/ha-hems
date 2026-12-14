@@ -13,6 +13,10 @@ The **Battery strategy** sensor is enabled by default. Its unique ID ends in
 Delete obsolete entities manually from Home Assistant's entity registry and update
 dashboards or automations that referenced them.
 
+Release **0.7.19** adds 200 W of fleet-wide headroom for native self consumption,
+preferring batteries with higher charge levels while respecting unit and site
+limits. Capacity protection and solar charging retain their existing behavior.
+
 Release **0.7.18** keeps automatic battery management enabled after external
 battery setting edits and temporary reading loss. Approved batteries are retried
 when they become available, and HEMS re-evaluates changed settings before issuing
