@@ -16,7 +16,6 @@ from hems.planning.capacity import Risk
 from hems.control.permissions import Control, Permission
 from hems.control.safety import live_stage
 from hems.control.live import LiveControlPipeline
-from hems.planning.battery import DEFAULT_WINTER
 from hems.models.battery import Proposal, Setting
 from hems.models.state import LiveControlResult
 from hems.planning.capacity import CapacityAssessment, EnergyEvidence, EnergySource, quarter_at
@@ -100,7 +99,7 @@ class LivePipelineTests(unittest.TestCase):
     def setUp(self):
         self.options = {}
         self.pipeline = LiveControlPipeline(
-            local_tz=UTC, reserve_schedule=DEFAULT_WINTER,
+            local_tz=UTC,
             options=lambda: self.options, permissions={"battery": PROOF},
         )
         self.executor = executor()
@@ -151,7 +150,7 @@ class LivePipelineTests(unittest.TestCase):
         self.options["capacity_protection"] = False
         self.assertIsNone(self.pipeline.candidate(frame, self.executor, top_up_engaged=False))
         result = self.pipeline.observe(self.frame(), self.executor, TOP_UP)
-        self.assertEqual(result.plan.strategy, Strategy.PRESERVE)
+        self.assertEqual(result.plan.strategy, Strategy.SELF_CONSUMPTION)
         self.assertEqual(self.executor.observed[-1][0].capacity_risk, Risk.WAITING)
 
     def test_disabling_peak_protection_can_release_existing_peak_support(self):
@@ -192,8 +191,7 @@ class LivePipelineTests(unittest.TestCase):
                 fleet=(replace(UNIT, ac=Reading(0, now)),),
             )
             result = self.pipeline.observe(frame, self.executor, TOP_UP)
-            if seconds < 20:
-                self.assertEqual(result.plan.strategy, Strategy.PRESERVE)
+            self.assertEqual(result.plan.strategy, Strategy.SELF_CONSUMPTION)
         self.assertEqual(result.plan.net_demand_w, 2778)
         self.assertEqual(result.plan.strategy, Strategy.SELF_CONSUMPTION)
         self.assertEqual(self.pipeline.candidate(frame, self.executor, top_up_engaged=False), (
@@ -204,7 +202,7 @@ class LivePipelineTests(unittest.TestCase):
         keys = ('high', 'middle', 'low')
         proof = replace(PROOF, owner_parallel_cap=True, site_discharge_w=2400)
         self.pipeline = LiveControlPipeline(
-            local_tz=UTC, reserve_schedule=DEFAULT_WINTER, options=lambda: self.options,
+            local_tz=UTC, options=lambda: self.options,
             permissions={key: proof for key in keys})
         self.executor = executor({key: ARMED['battery'] for key in keys})
         fleet = tuple(replace(UNIT, key=key, soc=soc) for key, soc in zip(keys, (95, 90, 85)))
@@ -268,32 +266,51 @@ class LivePipelineTests(unittest.TestCase):
         self.assertIsNone(frame.batteries[0].capabilities.manufacturer_floor)
         self.assertIsNot(frame.batteries[0], UNIT)
 
-    def test_configured_threshold_controls_live_discharge_start_and_stop(self):
-        self.options.update(discharge_threshold_w=1000, discharge_hysteresis_w=50)
-        capacity = assessment(Risk.WITHIN_TARGET, predicted=1165)
-        reports = [(0, 800), (10, 800), (20, 800),
-                   (25, 1050), (35, 1050), (45, 1050),
-                   (50, 1000), (55, 950), (65, 950), (75, 950)]
-        for seconds, demand in reports:
-            with self.subTest(seconds=seconds, demand=demand):
-                now = NOW + timedelta(seconds=seconds)
-                unit = replace(UNIT, ac=Reading(0, now), max_discharge_w=800 if seconds > 45 else 0)
-                frame = self.frame(
-                    now=now, grid=Reading(demand, now), counter=Reading(1000, now), fleet=(unit,),
-                    capacity=replace(capacity, evidence=replace(capacity.evidence, as_of=now)),
-                )
-                result = self.pipeline.observe(frame, self.executor, TOP_UP)
-                expected = Strategy.SELF_CONSUMPTION if 45 <= seconds < 75 else Strategy.PRESERVE
-                self.assertEqual(result.plan.strategy, expected)
-                candidate = self.pipeline.candidate(frame, self.executor, top_up_engaged=False)
-                if seconds == 45:
-                    self.assertEqual(candidate, (
-                        Proposal("battery", Setting.DISCHARGE_W, 800), Control.DISCHARGE,
-                    ))
-                elif seconds == 75:
-                    self.assertEqual(candidate, (
-                        Proposal("battery", Setting.DISCHARGE_W, 0), Control.DISCHARGE,
-                    ))
+    def test_fixed_reserve_stops_ordinary_support_but_allows_peak_support(self):
+        # Old settings must not prevent a 250 W base load using the overnight charge.
+        self.options.update(winter_preservation=False, winter_profile={'invalid': True},
+                            discharge_threshold_w=3000, discharge_hysteresis_w=50)
+        within = assessment(Risk.WITHIN_TARGET, predicted=1000)
+        unit = replace(UNIT, soc=50)
+        frame = self.frame(grid=Reading(250, NOW), fleet=(unit,), capacity=within)
+        result = self.pipeline.observe(frame, self.executor, TOP_UP)
+        self.assertEqual(result.plan.reserve, 20)
+        self.assertEqual(self.pipeline.candidate(frame, self.executor, top_up_engaged=False), (
+            Proposal('battery', Setting.DISCHARGE_W, 450), Control.DISCHARGE))
+        unit = replace(unit, soc=20, max_discharge_w=450, ac=Reading(250, NOW))
+        frame = self.frame(grid=Reading(0, NOW), fleet=(unit,), capacity=within)
+        result = self.pipeline.observe(frame, self.executor, TOP_UP)
+        self.assertEqual(result.plan.strategy, Strategy.PRESERVE)
+        self.assertEqual(self.pipeline.candidate(frame, self.executor, top_up_engaged=False), (
+            Proposal('battery', Setting.DISCHARGE_W, 0), Control.DISCHARGE))
+        unit = replace(unit, max_discharge_w=0, ac=Reading(0, NOW))
+        frame = self.frame(grid=Reading(3000, NOW), fleet=(unit,))
+        result = self.pipeline.observe(frame, self.executor, TOP_UP)
+        self.assertEqual(result.plan.strategy, Strategy.CAPACITY)
+        self.assertEqual(result.plan.targets[0].reserve, 10)
+        self.assertEqual(self.pipeline.candidate(frame, self.executor, top_up_engaged=False), (
+            Proposal('battery', Setting.DISCHARGE_W, result.plan.targets[0].discharge_w), Control.CAPACITY))
+        self.assertGreater(result.plan.targets[0].discharge_w, 0)
+        self.executor.owned_capacity.add('battery')
+        unit = replace(unit, soc=15, max_discharge_w=500, ac=Reading(250, NOW))
+        frame = self.frame(grid=Reading(0, NOW), fleet=(unit,), capacity=within)
+        self.pipeline.observe(frame, self.executor, TOP_UP)
+        self.assertEqual(self.pipeline.candidate(frame, self.executor, top_up_engaged=False), (
+            Proposal('battery', Setting.DISCHARGE_W, 0), Control.CAPACITY))
+
+        self.executor.owned_capacity.clear()
+        frame = self.frame(grid=Reading(0, NOW), fleet=(unit,), capacity=within)
+        result = self.pipeline.observe(frame, self.executor, TOP_UP)
+        self.assertEqual(result.plan.strategy, Strategy.PRESERVE)
+        self.assertEqual(self.pipeline.candidate(frame, self.executor, top_up_engaged=False), (
+            Proposal('battery', Setting.DISCHARGE_W, 0), Control.DISCHARGE))
+
+    def test_updated_reserve_is_checked_again_before_dispatch(self):
+        frame = self.frame(grid=Reading(250, NOW), fleet=(replace(UNIT, soc=30),),
+                           capacity=assessment(Risk.WITHIN_TARGET, predicted=1000))
+        self.pipeline.observe(frame, self.executor, TOP_UP)
+        self.options['peak_soc_reserve'] = 35
+        self.assertIsNone(self.pipeline.candidate(frame, self.executor, top_up_engaged=False))
 
     def test_peak_support_is_retained_within_target_only_when_owned(self):
         within = assessment(Risk.WITHIN_TARGET, predicted=2400)
@@ -313,7 +330,7 @@ class LivePipelineTests(unittest.TestCase):
     def test_unarmed_battery_still_constrains_site_envelope(self):
         permissions = {"battery": replace(PROOF, self_discharge=True),
                        "other": Permission(site_discharge_w=400)}
-        pipeline = LiveControlPipeline(local_tz=UTC, reserve_schedule=DEFAULT_WINTER,
+        pipeline = LiveControlPipeline(local_tz=UTC,
                                        options=lambda: {}, permissions=permissions)
         result = pipeline.observe(self.frame(), self.executor, TOP_UP)
         self.assertEqual(result.authorized_discharge_w, 400)

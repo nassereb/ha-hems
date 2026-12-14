@@ -5,13 +5,12 @@ from dataclasses import replace
 from datetime import datetime, timedelta, tzinfo
 from typing import TYPE_CHECKING, Any
 
-from ..const import CAPACITY_PROTECTION, METER_MAX_AGE, WINTER_PRESERVATION
+from ..const import CAPACITY_PROTECTION, METER_MAX_AGE
 from ..models.battery import (
     Battery, BatteryPlan, FleetSnapshot, Proposal, SiteLimits, Strategy,
 )
 from ..models.readings import Reading
 from ..models.state import LiveControlResult
-from ..planning.battery import ReserveSchedule
 from ..planning.live_battery import LiveBatteryPlanner
 from ..planning.capacity import CapacityAssessment, Risk, quarter_at
 from ..settings import BatteryPolicy, UnitCaps
@@ -33,14 +32,13 @@ class LiveControlPipeline:
         self,
         *,
         local_tz: tzinfo,
-        reserve_schedule: ReserveSchedule,
         options: Callable[[], Mapping[str, Any]],
         permissions: Mapping[str, Permission],
     ) -> None:
         self._options = options
         self._permissions = permissions
         self._policy = LiveBatteryPlanner(
-            local_tz=local_tz, reserve_schedule=reserve_schedule
+            local_tz=local_tz
         )
         self.plan: BatteryPlan | None = None
 
@@ -104,9 +102,6 @@ class LiveControlPipeline:
         )
 
     def _configure_live(self, executor: NativeExecutor, *, emergency: bool) -> None:
-        self._policy.winter_preservation = (
-            self.owner_discharge_active(executor) or self._options().get(WINTER_PRESERVATION, True)
-        )
         armed = [self._permissions[key] for key in executor.armed]
         self._policy.configure_site(
             SiteLimits(
@@ -153,7 +148,7 @@ class LiveControlPipeline:
             or capacity.evidence is not None
             and not timedelta(0) <= now - capacity.evidence.as_of <= METER_MAX_AGE
         ):
-            risk = Risk.WAITING
+            risk = Risk.STALE
         prepared = []
         for unit in fleet:
             proof = self._permissions.get(unit.key, Permission())
@@ -219,7 +214,11 @@ class LiveControlPipeline:
             for key, p in self._permissions.items()
         }
         capacity_enabled = self.capacity_control_enabled(executor)
+        policy = BatteryPolicy.from_options(self._options())
         targets = self.plan.targets if self.plan else ()
+        if self.plan and self.plan.strategy is Strategy.CAPACITY:
+            targets = tuple(replace(t, reserve=max(t.reserve, policy.emergency_soc_reserve))
+                            for t in targets)
         if self.plan and self.plan.strategy is Strategy.CAPACITY and not capacity_enabled:
             # A queued peak plan must not become ordinary discharge authority.
             targets = tuple(replace(t, discharge_w=0) for t in targets)
@@ -230,6 +229,6 @@ class LiveControlPipeline:
             executor.armed,
             executor.owned_stops,
             executor.owned_capacity,
-            ordinary_reserve=self.plan.reserve if self.plan and self.plan.reserve is not None else 100,
+            ordinary_reserve=policy.peak_soc_reserve,
             capacity_enabled=capacity_enabled,
         )

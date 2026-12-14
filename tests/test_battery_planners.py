@@ -73,17 +73,15 @@ class BatteryPlannerTests(unittest.TestCase):
         self.assertEqual([t.key for t in live.targets], ['second', 'first'])
         self.assertEqual([t.discharge_w for t in live.targets], [500, 0])
 
-    def test_ordinary_demand_needs_new_reports_and_twenty_second_hold(self):
-        frame = replace(FRAME, capacity_risk=Risk.WITHIN_TARGET,
-                        grid=Reading(800, NOW))
-        for kind in PLANNERS:
-            with self.subTest(planner=kind.__name__):
-                planner = self.planner(kind)
-                self.assertEqual(planner.observe(frame).strategy, Strategy.PRESERVE)
-                duplicate = replace(frame, now=NOW + timedelta(seconds=20))
-                self.assertEqual(planner.observe(duplicate).strategy, Strategy.PRESERVE)
-                self.assertEqual(planner.observe(fresh(frame, duplicate.now)).strategy,
-                                 Strategy.SELF_CONSUMPTION)
+    def test_small_household_load_is_supplied_immediately(self):
+        for demand in (1, 100, 250, 400, 500):
+            with self.subTest(demand=demand):
+                frame = replace(FRAME, capacity_risk=Risk.WITHIN_TARGET,
+                                grid=Reading(demand, NOW))
+                plan = self.planner(LiveBatteryPlanner).observe(frame)
+                self.assertEqual(plan.strategy, Strategy.SELF_CONSUMPTION)
+                self.assertEqual(plan.targets[0].discharge_w, demand + 200)
+                self.assertEqual(plan.reserve, 20)
 
     def test_ordinary_discharge_moves_from_25_percent_to_higher_charge_battery(self):
         low = replace(UNIT, key='low', soc=25, max_discharge_w=800,
@@ -93,7 +91,6 @@ class BatteryPlannerTests(unittest.TestCase):
         frame = replace(FRAME, batteries=(low, high, other),
                         grid=Reading(0, NOW), capacity_risk=Risk.WITHIN_TARGET)
         planner = self.planner(LiveBatteryPlanner)
-        planner.winter_preservation = False
         for seconds in (0, 10, 20):
             frame = fresh(frame, NOW + timedelta(seconds=seconds))
             plan = planner.observe(frame)
@@ -117,7 +114,6 @@ class BatteryPlannerTests(unittest.TestCase):
 
     def ordinary_plan(self, demand, *, site=SITE, policy=BatteryPolicy(), batteries=None):
         planner = LiveBatteryPlanner(local_tz=NOW.tzinfo, site=site, policy=policy)
-        planner.winter_preservation = False
         frame = replace(FRAME, capacity_risk=Risk.WITHIN_TARGET,
                         grid=Reading(demand, NOW), batteries=batteries or (
                             replace(UNIT, key='low', soc=25),
@@ -167,61 +163,59 @@ class BatteryPlannerTests(unittest.TestCase):
         targets = self.ordinary_plan(1200, site=replace(SITE, shared_p1=False))
         self.assertEqual(targets, {'high': 800, 'middle': 0, 'low': 0})
 
-    def test_no_headroom_without_positive_net_demand_during_stop_hold(self):
+    def test_no_headroom_without_positive_net_demand(self):
         planner = self.planner(LiveBatteryPlanner)
-        planner.winter_preservation = False
         frame = replace(FRAME, capacity_risk=Risk.WITHIN_TARGET, grid=Reading(600, NOW))
         for seconds in (0, 10, 20):
             planner.observe(fresh(frame, NOW + timedelta(seconds=seconds)))
         for seconds, demand in ((30, 0), (40, -100)):
             frame = replace(frame, grid=Reading(demand, NOW))
             plan = planner.observe(fresh(frame, NOW + timedelta(seconds=seconds)))
-            self.assertEqual(plan.strategy, Strategy.SELF_CONSUMPTION)
+            self.assertEqual(plan.strategy, Strategy.PRESERVE)
             self.assertTrue(all(t.discharge_w == 0 for t in plan.targets))
 
-    def test_ordinary_discharge_stops_after_low_demand_hold(self):
-        high = replace(FRAME, capacity_risk=Risk.WITHIN_TARGET, grid=Reading(2778, NOW))
-        low = replace(high, grid=Reading(400, NOW))
-        for kind in PLANNERS:
-            with self.subTest(planner=kind.__name__):
-                planner = self.planner(kind)
-                for seconds in (0, 10, 20):
-                    planner.observe(fresh(high, NOW + timedelta(seconds=seconds)))
-                for seconds in (25, 35):
-                    self.assertEqual(planner.observe(fresh(low, NOW + timedelta(seconds=seconds))).strategy,
-                                     Strategy.SELF_CONSUMPTION)
-                self.assertEqual(planner.observe(fresh(low, NOW + timedelta(seconds=45))).strategy,
-                                 Strategy.PRESERVE)
+    def test_fixed_reserve_applies_all_day_and_peak_can_use_it(self):
+        for hour in (0, 6, 12, 16, 19, 21, 23):
+            for soc in (10, 15, 20, 23, 50):
+                with self.subTest(hour=hour, soc=soc):
+                    now = NOW.replace(hour=hour)
+                    frame = fresh(replace(FRAME, capacity_risk=Risk.WITHIN_TARGET,
+                                          grid=Reading(250, NOW),
+                                          batteries=(replace(UNIT, soc=soc),)), now)
+                    planner = self.planner(LiveBatteryPlanner)
+                    ordinary = planner.observe(frame)
+                    self.assertEqual(ordinary.reserve, 20)
+                    self.assertEqual(ordinary.targets[0].discharge_w, 450 if soc >= 23 else 0)
+                    peak = planner.observe(replace(frame, capacity_risk=Risk.AT_RISK))
+                    self.assertEqual(peak.targets[0].discharge_w, 250 if soc > 10 else 0)
 
-    def test_saved_threshold_changes_live_planner(self):
-        options = update_number({}, 'discharge_threshold_w', 1000)
-        for kind in PLANNERS:
-            with self.subTest(planner=kind.__name__):
-                planner = self.planner(kind, policy=BatteryPolicy.from_options(options))
-                frame = replace(FRAME, capacity_risk=Risk.WITHIN_TARGET, grid=Reading(800, NOW))
-                for seconds in (0, 10, 20):
-                    plan = planner.observe(fresh(frame, NOW + timedelta(seconds=seconds)))
-                self.assertEqual(plan.strategy, Strategy.PRESERVE)
-                frame = replace(frame, grid=Reading(1050, NOW))
-                for seconds in (25, 35, 45):
-                    plan = planner.observe(fresh(frame, NOW + timedelta(seconds=seconds)))
-                self.assertEqual(plan.strategy, Strategy.SELF_CONSUMPTION)
-
-        for invalid in (99, 3001, 500.5, True, float('nan'), float('inf')):
+    def test_reserve_settings_are_validated_and_old_policy_is_ignored(self):
+        options = update_number({}, 'peak_soc_reserve', 30)
+        plan = self.planner(LiveBatteryPlanner, policy=BatteryPolicy.from_options(options)).observe(
+            replace(FRAME, capacity_risk=Risk.WITHIN_TARGET, grid=Reading(250, NOW)))
+        self.assertEqual(plan.reserve, 30)
+        legacy = BatteryPolicy.from_options({'winter_profile': {'invalid': True},
+                                            'winter_preservation': False,
+                                            'discharge_threshold_w': 3000,
+                                            'discharge_hysteresis_w': 1000})
+        self.assertEqual(legacy, BatteryPolicy())
+        self.assertEqual(BatteryPolicy.from_options({'emergency_soc_reserve': 35}).peak_soc_reserve, 35)
+        for invalid in (9, 101, 20.5, True, float('nan'), float('inf')):
             with self.subTest(value=invalid), self.assertRaises(ValueError):
-                update_number({}, 'discharge_threshold_w', invalid)
+                update_number({}, 'peak_soc_reserve', invalid)
+        with self.assertRaisesRegex(ValueError, 'cannot exceed'):
+            update_number({}, 'emergency_soc_reserve', 30)
+        with self.assertRaisesRegex(ValueError, 'cannot exceed'):
+            update_number({'emergency_soc_reserve': 15}, 'peak_soc_reserve', 10)
 
-    def test_backward_clock_reset_preserves_concrete_policy_and_reserve_preference(self):
+    def test_backward_clock_reset_preserves_concrete_policy(self):
         frame = FRAME
         for kind in PLANNERS:
             with self.subTest(planner=kind.__name__):
-                planner = self.planner(kind)
-                planner.winter_preservation = False
+                planner = self.planner(kind, policy=BatteryPolicy(peak_soc_reserve=30))
                 planner.observe(fresh(frame, NOW + timedelta(seconds=40)))
-                expected = self.planner(kind)
-                expected.winter_preservation = False
+                expected = self.planner(kind, policy=BatteryPolicy(peak_soc_reserve=30))
                 self.assertEqual(planner.observe(frame), expected.observe(frame))
-                self.assertFalse(planner.winter_preservation)
 
 
 if __name__ == '__main__':

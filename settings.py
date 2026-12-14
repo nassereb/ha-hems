@@ -33,8 +33,7 @@ class NumberSetting:
 
 
 POLICY_NUMBERS = {
-    "discharge_threshold_w": NumberSetting(500, 100, 3000, "W"),
-    "discharge_hysteresis_w": NumberSetting(50, 1, 1000, "W"),
+    "peak_soc_reserve": NumberSetting(20, EMERGENCY_SOC, 100, "%"),
     "solar_soc_target": NumberSetting(SOLAR_SOC, 10, SOLAR_SOC, "%"),
     "emergency_soc_reserve": NumberSetting(EMERGENCY_SOC, EMERGENCY_SOC, 100, "%"),
 }
@@ -54,8 +53,7 @@ class UnitCaps:
 
 @dataclass(frozen=True, slots=True)
 class BatteryPolicy:
-    discharge_threshold_w: int = 500
-    discharge_hysteresis_w: int = 50
+    peak_soc_reserve: int = 20
     solar_soc_target: int = SOLAR_SOC
     emergency_soc_reserve: int = EMERGENCY_SOC
     unit_caps: Mapping[str, UnitCaps] = field(default_factory=dict)
@@ -66,12 +64,16 @@ class BatteryPolicy:
             key: spec.validate(options.get(key, spec.default))
             for key, spec in POLICY_NUMBERS.items()
         }
-        if values["discharge_hysteresis_w"] >= values["discharge_threshold_w"]:
-            raise ValueError("Discharge hysteresis must be smaller than the activation threshold.")
+        if "peak_soc_reserve" not in options:
+            values["peak_soc_reserve"] = max(20, values["emergency_soc_reserve"])
+        if values["emergency_soc_reserve"] > values["peak_soc_reserve"]:
+            raise ValueError("Capacity protection minimum charge cannot exceed the peak protection reserve.")
         return cls(**values)
 
 
 def number_value(options: Mapping[str, Any], key: str) -> int:
+    if key == "peak_soc_reserve":
+        return BatteryPolicy.from_options(options).peak_soc_reserve
     return options.get(key, NUMBERS[key].default)
 
 
@@ -80,6 +82,7 @@ def update_number(
 ) -> dict[str, Any]:
     """Return one validated options change without mutating the existing config entry."""
     updated = dict(options)
+    updated.setdefault("peak_soc_reserve", number_value(options, "peak_soc_reserve"))
     updated[key] = NUMBERS[key].validate(value)
     BatteryPolicy.from_options(updated)
     return updated

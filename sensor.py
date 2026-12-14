@@ -272,10 +272,7 @@ class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
             return self._household_batteries()
         if self.entity_description.key == "live_readiness":
             result = summary(self.coordinator)
-            result["winter_reserves"] = [
-                {"start": start.isoformat(timespec="minutes"), "reserve_pct": reserve}
-                for start, reserve in self.coordinator.battery_control.reserve_schedule
-            ]
+            result["peak_protection_reserve_pct"] = self.coordinator.battery_control.peak_reserve
             return result
         if self.entity_description.key == "verified_discharge":
             return {
@@ -288,7 +285,7 @@ class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
         return {
             "decision_reason": self.coordinator.battery_control.battery_control_status,
             "top_up_status": self.coordinator.top_up.status,
-            "winter_reserve_pct": plan.reserve if plan else None,
+            "peak_protection_reserve_pct": plan.reserve if plan else None,
             "blockers": plan.blocked if plan else (),
             "planned_targets": [
                 {

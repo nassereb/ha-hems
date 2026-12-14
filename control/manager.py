@@ -9,10 +9,10 @@ from homeassistant.util import dt as dt_util
 
 from ..const import (
     AUTOMATIC_MANAGEMENT, CAPACITY_PROTECTION, OFF_PEAK_TOP_UP,
-    TOP_UP_POWER, TOP_UP_TARGET, WINTER_PRESERVATION,
+    TOP_UP_POWER, TOP_UP_TARGET,
 )
 from ..models.battery import IDLE_W, Strategy, WorkMode
-from ..planning.battery import WINTER_PROFILE, ReserveSchedule, parse_winter_profile
+from ..settings import BatteryPolicy
 from .permissions import NATIVE_PERMITS, Control, Permission
 
 if TYPE_CHECKING:
@@ -110,8 +110,8 @@ class BatteryControlManager:
         return permissions
 
     @property
-    def reserve_schedule(self) -> ReserveSchedule:
-        return parse_winter_profile(self._entry.options.get(WINTER_PROFILE))
+    def peak_reserve(self) -> int:
+        return BatteryPolicy.from_options(self._entry.options).peak_soc_reserve
 
     @property
     def armed(self) -> Mapping[str, frozenset[Control]]:
@@ -181,7 +181,7 @@ class BatteryControlManager:
                 None,
             )
             native = unit.capabilities.discharge_soc if unit else None
-            required = max(proof.floor_pct, *(reserve for _, reserve in self.reserve_schedule))
+            required = max(proof.floor_pct, self.peak_reserve)
             if native is None or native.maximum < required:
                 raise HomeAssistantError(
                     "The native cutoff cannot cover the configured reserve; "
@@ -196,10 +196,8 @@ class BatteryControlManager:
         )
 
     def set_discharge_preference(self, key: str, enabled: bool) -> None:
-        if key not in (CAPACITY_PROTECTION, WINTER_PRESERVATION):
+        if key != CAPACITY_PROTECTION:
             raise ValueError("Unknown battery preference")
-        if key == WINTER_PRESERVATION and not enabled and self.owner_discharge_active:
-            raise HomeAssistantError("Owner-approved discharge requires the winter reserve")
         self._hass.config_entries.async_update_entry(
             self._entry, options={**self._entry.options, key: enabled}
         )
@@ -293,7 +291,7 @@ class BatteryControlManager:
         if any(b.mode is not WorkMode.SELF for b in state.fleet if b.mode is not None):
             return "Waiting for all batteries to be in Self Consumption"
         if self._live.plan.strategy is Strategy.PRESERVE:
-            return "Saving battery energy · waiting for sustained demand"
+            return "Saving battery energy · no household demand"
         if self._live.plan.strategy is Strategy.SELF_CONSUMPTION:
             return (
                 "Allowing battery discharge to help supply your home"

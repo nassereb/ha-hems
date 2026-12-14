@@ -13,6 +13,12 @@ The **Battery strategy** sensor is enabled by default. Its unique ID ends in
 Delete obsolete entities manually from Home Assistant's entity registry and update
 dashboards or automations that referenced them.
 
+Release **0.7.20** replaces Winter energy preservation and the ordinary discharge
+threshold with a fixed **Peak protection reserve**, defaulting to **20%**.
+Batteries support small household loads above that reserve; quarter-hour peak
+protection can use the protected energy down to its separate minimum, defaulting
+to **10%**. Retired controls are removed automatically when HEMS loads.
+
 Release **0.7.19** adds 200 W of fleet-wide headroom for native self consumption,
 preferring batteries with higher charge levels while respecting unit and site
 limits. Capacity protection and solar charging retain their existing behavior.
@@ -29,8 +35,8 @@ its unique ID ends in `_mode`. Update any dashboard or template references to it
 
 | Strategy | Raw sensor state | Meaning |
 | --- | --- | --- |
-| Native self consumption | `self_consumption` | Allow battery support for sustained household demand. |
-| Preserve charge | `preserve` | Retain energy or wait for sustained demand. |
+| Native self consumption | `self_consumption` | Allow battery support for household demand above the protected charge reserve. |
+| Preserve charge | `preserve` | Keep the peak reserve or wait for household demand. |
 | Solar capture | `solar` | Leave solar charging to the native battery controller, within approved limits. |
 | Capacity protection | `capacity` | Plan battery support to reduce quarter-hour import. |
 | Off-peak top-up | `top_up` | The top-up controller has confirmed charging. |
@@ -188,8 +194,7 @@ Marstek regulates actual output within those limits. For example, with 800 W per
 battery and sufficient site allowance, 600 W demand allows one battery up to
 800 W; 1,200 W demand allows 800 W from one and 600 W from another. The headroom
 is a fixed fleet-wide allowance. Native and configured unit limits, combined
-site limits, reserves, and the ordinary discharge activation threshold still
-apply. No headroom is added when net demand is zero or negative, or to capacity
+site limits and reserves still apply. No headroom is added when net demand is zero or negative, or to capacity
 protection or solar charging plans.
 
 ```mermaid
@@ -212,9 +217,8 @@ on their own still pause after an external setting change.
 #### Example: a large appliance starts
 
 1. Grid import rises when an appliance starts using more power.
-2. After sustained demand passes the ordinary discharge threshold, the live
-   planner allows battery support. With the defaults, that means at least
-   **550 W for 20 seconds**, while preserving the ordinary charge reserve.
+2. The live planner allows support for positive household demand, including small
+   base loads, while keeping the **Peak protection reserve** (default **20%**).
 3. The safety gate checks authority, charge levels, readings, and power limits.
 4. If allowed, HEMS changes a battery discharge limit and checks the readback.
 5. Measured battery power shows whether the battery is actually helping.
@@ -231,23 +235,19 @@ If battery support is insufficient, HEMS may still exceed the target.
 
 | Situation | Battery decision, subject to reserves and limits |
 | --- | --- |
-| Total demand stays at or above 550 W for 20 seconds, forecast within target | Allow ordinary discharge. |
-| Total demand stays at or below 450 W for 20 seconds | End ordinary discharge. |
+| Positive household demand, battery above its reserve | Allow ordinary discharge, including small loads. |
+| Battery reaches its reserve, or no positive household demand | End ordinary discharge; use grid power as needed. |
 | Quarter-hour forecast exceeds the target | Request peak protection discharge. |
 | Measured solar surplus | Allow solar charging. |
 | Off-peak top-up enabled and eligible | Charge toward the configured top-up target if there is import headroom. |
-
-The 550 W / 450 W examples use the default 500 W threshold and 50 W buffer.
 
 ## Everyday controls
 
 | Control | What it does |
 | --- | --- |
 | **Automatic management** | Enables approved automatic battery discharge control. Turning it off leaves the separate top-up feature alone. |
-| **Ordinary discharge threshold** | Sets the demand threshold for ordinary discharge: 100-3,000 W, default 500 W. |
-| **Ordinary discharge buffer** | Adds a margin above/below the threshold to avoid frequent switching; default 50 W. |
+| **Peak protection reserve** | Charge retained from ordinary consumption at all hours; default 20%. Peak protection may use this energy down to its separate minimum. |
 | **Capacity protection** | Allows armed, approved batteries to help limit quarter-hour import. Turning it off keeps monitoring running. |
-| **Winter energy preservation** | Uses the time-based reserve for ordinary discharge. Some owner-approved configurations require it to stay enabled. |
 | **Off-peak battery top-up** | Separately enables overnight/weekend charging, subject to its own checks. |
 | **Stop HEMS** | Disarms native controls and disables/releases HEMS top-up. Monitoring continues. |
 
@@ -275,39 +275,38 @@ commands still require reconciliation before writes can resume.
 Stopping HEMS relinquishes its authority. It is not a physical battery shutdown
 and does not promise to undo every previously confirmed native setting.
 
-### Set the ordinary discharge threshold
+### Peak protection reserve
 
-Open the **HEMS device > Configuration** and adjust **Ordinary discharge threshold**.
-It applies to live control and is saved across restarts.
+**SOC** means state of charge: how full a battery is. **Peak protection reserve**
+replaces Winter energy preservation, its five scheduled reserves, and the ordinary
+power threshold and buffer. The fixed reserve defaults to **20%**, all day and all
+seasons. Change it in **HEMS device > Configuration**.
 
-For example, with a **1,000 W** threshold and **50 W** buffer:
+After an overnight top-up to 50%, batteries can supply household demand, including
+small base loads, until they reach 20%. Ordinary consumption then uses the grid.
+Solar surplus can recharge batteries and make energy available again. There is no
+schedule, demand activation threshold, or forced discharge to reach a charge target.
+The existing fleet-wide 200 W cap headroom still applies; native controllers decide
+actual output. Small charge-level margins and command settling avoid repeated switching.
 
-- Start ordinary discharge after demand stays at or above **1,050 W for 20 seconds**.
-- End ordinary discharge after demand stays at or below **950 W for 20 seconds**.
+**Capacity protection minimum charge** remains separate and defaults to **10%**.
+Peak protection can use the energy between 20% and 10% when needed and approved.
+Once peak support ends, ordinary use cannot continue below the 20% reserve.
+The reserve does not recharge itself after peak support consumes it.
+The minimum charge cannot be set above the peak reserve. On upgrade, an existing
+minimum above 20% is retained and becomes the initial peak reserve as well.
 
-Changing this policy setting disarms automatic management; enable it again after
-making your changes. Battery reserves, power limits, and separate peak protection
-still apply.
+Manufacturer floors, permissions, observed native cutoffs, and unit/site power
+limits still apply. The reserve is enforced by HEMS planning and discharge-stop
+commands; it is not automatically written as a matching battery cutoff register.
+It cannot guarantee an exact physical 20% floor during communication loss or
+battery response delays. Sufficient energy and output power are both needed to
+stay within the quarter-hour target. Appliance pausing is not implemented.
 
-### Reserves: ordinary use versus peak protection
-
-**SOC** means state of charge: how full a battery is. The default winter reserve
-for ordinary household support follows Home Assistant's local time:
-
-| From | Ordinary reserve |
-| --- | --- |
-| 00:00 | 20% |
-| 06:00 | 70% |
-| 16:00 | 50% |
-| 19:00 | 35% |
-| 21:00 | 20% |
-
-The schedule is configurable. **Peak protection has a separate minimum charge**,
-defaulting to 10%, and can use energy below the ordinary winter reserve where
-permissions and battery limits allow it. Stricter applicable battery floors and
-observed native cutoffs still constrain live peak support. The winter schedule
-is a planning threshold; it is not automatically written as a matching battery
-cutoff register value.
+Retired winter and threshold options and their switch/number entities are removed
+when the integration loads. The battery strategy attribute is now
+`peak_protection_reserve_pct`, replacing `winter_reserve_pct`; update any templates
+that used the old attribute. Top-up settings and battery approvals are retained.
 
 ### Optional off-peak top-up
 
@@ -480,7 +479,7 @@ snapshot as authority to write.
 | [telemetry/meter.py](telemetry/meter.py), [telemetry/marstek.py](telemetry/marstek.py), [telemetry/loads.py](telemetry/loads.py) | Read and normalize the respective sources. |
 | [planning/capacity.py](planning/capacity.py) | `CapacityEngine`: import budget and forecast. |
 | [planning/live_battery.py](planning/live_battery.py) | `LiveBatteryPlanner`: live-specific battery rules. |
-| [planning/battery.py](planning/battery.py) | Shared battery reserve, demand, dwell, and allocation calculations. |
+| [planning/battery.py](planning/battery.py) | Shared battery reserve, demand, and allocation calculations. |
 | [control/manager.py](control/manager.py) | `BatteryControlManager`: operator actions, permission loading, and status. |
 | `control/permissions.py`, `control/safety.py` | Control permissions and safety gates. `live_stage()` selects one allowed native change. |
 | [control/executor.py](control/executor.py) | `NativeExecutor`: serialized writes and confirmation; `MarstekServiceAdapter`: HA service translation. |

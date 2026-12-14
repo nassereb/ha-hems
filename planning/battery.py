@@ -1,9 +1,8 @@
 """Battery calculations and history for real control."""
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
 from dataclasses import replace
-from datetime import UTC, datetime, time, timedelta, tzinfo
+from datetime import UTC, datetime, tzinfo
 from math import isfinite
 
 from ..models.battery import (
@@ -24,41 +23,10 @@ from ..models.battery import (
     underlying_net_demand,
 )
 from .capacity import Risk
-from ..const import METER_MAX_AGE
 from ..settings import BatteryPolicy, UnitCaps
 
-_THRESHOLD_HOLD = timedelta(seconds=20)
 _HEADROOM_W = 100
 _RISK = {Risk.AT_RISK, Risk.UNAVOIDABLE}
-WINTER_PROFILE = "winter_profile"
-DEFAULT_WINTER = tuple(
-    (time(h), reserve) for h, reserve in ((0, 20), (6, 70), (16, 50), (19, 35), (21, 20))
-)
-type ReserveSchedule = tuple[tuple[time, int], ...]
-
-
-def parse_winter_profile(raw: Mapping[str, str | float] | None) -> ReserveSchedule:
-    """Validate five ordered local periods. The final period wraps over midnight."""
-    if raw is None:
-        return DEFAULT_WINTER
-    result: list[tuple[time, int]] = []
-    for i in range(1, len(DEFAULT_WINTER) + 1):
-        start = time.fromisoformat(str(raw[f"start_{i}"]))
-        pct = float(raw[f"reserve_{i}"])
-        if start.tzinfo is not None or not 10 <= pct <= 100 or not pct.is_integer():
-            raise ValueError("Invalid local start or reserve")
-        if result and start <= result[-1][0]:
-            raise ValueError("Reserve start times must be strictly increasing")
-        result.append((start, int(pct)))
-    return tuple(result)
-
-
-def winter_reserve(
-    now: datetime, local_tz: tzinfo, schedule: ReserveSchedule = DEFAULT_WINTER
-) -> int:
-    """Use local wall-clock periods, including repeated DST hours."""
-    wall = now.astimezone(local_tz).time()
-    return next((pct for start, pct in reversed(schedule) if start <= wall), schedule[-1][1])
 
 
 def _cap(
@@ -86,13 +54,13 @@ def _discharge_cutoff(battery: Battery, reserve: int) -> int | None:
     c = battery.capabilities
     if not c.native_soc_limits or c.discharge_soc is None:
         return None
-    # A larger reserve (e.g. 70%) is an HA eligibility gate, not a 70% register write.
+    # The ordinary reserve is an HA eligibility gate, not a matching register write.
     found = c.discharge_soc.below(reserve)
     return found if found is not None and found >= (c.effective_floor or 0) else None
 
 
 class _BatteryPlanner(ABC):
-    """Shared reserve, demand, dwell, and allocation calculations for explicit planners."""
+    """Shared reserve, demand, and allocation calculations for explicit planners."""
 
     unit_charge_limit_w: int
     fleet_charge_limit_w: int
@@ -102,28 +70,16 @@ class _BatteryPlanner(ABC):
         *,
         local_tz: tzinfo,
         site: SiteLimits = SiteLimits(),
-        reserve_schedule: ReserveSchedule = DEFAULT_WINTER,
         policy: BatteryPolicy = BatteryPolicy(),
     ) -> None:
         self._local_tz = local_tz
         self._site = site
-        self._reserve_schedule = reserve_schedule
         self._policy = policy
-        self.winter_preservation = True
-        self._ordinary = False
-        self._threshold_since: datetime | None = None
-        self._last_grid_report: datetime | None = None
         self._last_now: datetime | None = None
         self._prior: tuple[Target, ...] = ()
 
     def configure(self, policy: BatteryPolicy) -> None:
         """Apply policy settings without losing native reconciliation history."""
-        if (
-            policy.discharge_threshold_w != self._policy.discharge_threshold_w
-            or policy.discharge_hysteresis_w != self._policy.discharge_hysteresis_w
-        ):
-            self._ordinary = False
-            self._threshold_since = self._last_grid_report = None
         self._policy = policy
 
     def configure_site(self, site: SiteLimits) -> None:
@@ -142,28 +98,20 @@ class _BatteryPlanner(ABC):
             else None,
         )
         if self._last_now is not None and s.now < self._last_now:
-            winter_preservation = self.winter_preservation
             self.__init__(
                 local_tz=self._local_tz,
                 site=self._site,
-                reserve_schedule=self._reserve_schedule,
                 policy=self._policy,
             )
-            self.winter_preservation = winter_preservation
         self._last_now = s.now
         if not s.batteries:
             return BatteryPlan(Strategy.NOT_CONFIGURED)
         net = underlying_net_demand(s)
-        reserve = (
-            winter_reserve(s.now, self._local_tz, self._reserve_schedule)
-            if self.winter_preservation
-            else 0
-        )
+        reserve = self._policy.peak_soc_reserve
         correction = s.peak_correction_w
         emergency = s.capacity_risk in _RISK or correction is not None
         lease_active = any(b.grid_lease is not None for b in s.batteries)
         ready = net is not None and all(_ready(b) for b in s.batteries)
-        self._track_demand(s, net if ready and not emergency else None)
         targets = tuple(
             Target(
                 b.key,
@@ -211,12 +159,13 @@ class _BatteryPlanner(ABC):
         ):
             strategy = Strategy.SOLAR
             targets = self._allocate(s, targets, min(-net, s.solar_w) - _HEADROOM_W)
-        elif self._ordinary:
+        elif net > 0:
             strategy = Strategy.SELF_CONSUMPTION
             targets = self._allocate(
-                s, targets, net + SELF_CONSUMPTION_HEADROOM_W if net > 0 else 0,
-                discharge=True,
+                s, targets, net + SELF_CONSUMPTION_HEADROOM_W, discharge=True,
             )
+            if not any(t.discharge_w for t in targets):
+                strategy = Strategy.PRESERVE
         else:
             strategy = Strategy.PRESERVE
 
@@ -266,32 +215,6 @@ class _BatteryPlanner(ABC):
             or sum(max(0, w) for w in ac)
             > min(FLEET_LIMIT_W, discharge if discharge is not None else FLEET_LIMIT_W)
         )
-
-    def _track_demand(self, s: FleetSnapshot, net: float | None) -> None:
-        """Apply the configured demand threshold and buffer on new meter reports."""
-        if net is None:
-            self._ordinary = False
-            self._threshold_since = self._last_grid_report = None
-            return
-        stamp = s.grid.reported_at.astimezone(UTC)
-        previous = self._last_grid_report
-        if previous is not None and stamp <= previous:
-            return
-        if previous is not None and stamp - previous > METER_MAX_AGE:
-            self._ordinary = False
-            self._threshold_since = None
-        self._last_grid_report = stamp
-        center = self._policy.discharge_threshold_w
-        hysteresis = self._policy.discharge_hysteresis_w
-        qualifies = net <= center - hysteresis if self._ordinary else net >= center + hysteresis
-        if not qualifies:
-            self._threshold_since = None
-            return
-        if self._threshold_since is None:
-            self._threshold_since = stamp
-        elif stamp - self._threshold_since >= _THRESHOLD_HOLD:
-            self._ordinary = not self._ordinary
-            self._threshold_since = None
 
     def _allocate(
         self,

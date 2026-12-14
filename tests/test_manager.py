@@ -13,7 +13,6 @@ from hems.models.battery import BatteryPlan, FleetSnapshot, NativeRange, Proposa
 from hems.models.readings import Reading
 from hems.control.live import LiveControlPipeline
 from hems.control.permissions import Control, NATIVE_PERMITS, Permission
-from hems.planning.battery import DEFAULT_WINTER
 
 with home_assistant_boundaries():
     from homeassistant.core import Context
@@ -46,7 +45,7 @@ class BatteryControlManagerTests(unittest.IsolatedAsyncioTestCase):
         self.native = NativeExecutor(self.hass, 'test', self.adapter, lambda now: self.frame,
                                      lambda frame: None, Mock(),
                                      automatic_management=lambda: self.entry.options.get('automatic_management', False))
-        self.live = LiveControlPipeline(local_tz=NOW.tzinfo, reserve_schedule=DEFAULT_WINTER,
+        self.live = LiveControlPipeline(local_tz=NOW.tzinfo,
                                         options=lambda: self.entry.options,
                                         permissions=self.permissions)
         self.manager = BatteryControlManager(
@@ -214,14 +213,14 @@ class BatteryControlManagerTests(unittest.IsolatedAsyncioTestCase):
         self.manager.start_automatic()
         self.assertEqual(set(self.manager.armed), {'battery', 'other'})
 
-    def test_reserve_permission_requires_cutoff_covering_schedule(self):
+    def test_reserve_permission_requires_cutoff_covering_fixed_reserve(self):
         self.permissions['battery'] = replace(
             PROOF, owner_ordinary_cap=False, electrical=True, safe_stop_and_loss=True,
             floor_pct=10, native_discharge_soc=True,
         )
         self.fleet = (replace(UNIT, discharge_cutoff=10,
                               capabilities=replace(UNIT.capabilities,
-                                                   discharge_soc=NativeRange(10, 30, 1))),)
+                                                   discharge_soc=NativeRange(10, 15, 1))),)
         self.frame = replace(self.frame, batteries=self.fleet)
         with self.assertRaisesRegex(HomeAssistantError, 'cutoff cannot cover'):
             self.manager.arm_native('battery', Control.RESERVE)
@@ -405,10 +404,10 @@ class BatteryControlManagerTests(unittest.IsolatedAsyncioTestCase):
         self.refresh.assert_called_once_with()
         self.assertEqual(self.manager.capacity_status, 'Off \u00b7 quarter-hour monitoring continues')
 
-    def test_owner_discharge_prevents_disabling_winter_reserve(self):
+    def test_retired_winter_preference_cannot_disable_fixed_reserve(self):
         self.manager.start_automatic()
         self.update.reset_mock()
-        with self.assertRaisesRegex(HomeAssistantError, 'requires the winter reserve'):
+        with self.assertRaisesRegex(ValueError, 'Unknown battery preference'):
             self.manager.set_discharge_preference('winter_preservation', False)
         with self.assertRaisesRegex(ValueError, 'Unknown battery preference'):
             self.manager.set_discharge_preference('unknown', True)

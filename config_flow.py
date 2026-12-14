@@ -25,10 +25,8 @@ from homeassistant.helpers.selector import (
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
-    TimeSelector,
 )
 
-from .planning.battery import DEFAULT_WINTER, WINTER_PROFILE, parse_winter_profile
 from .const import (
     AUTOMATIC_MANAGEMENT,
     CAPACITY_TARGET,
@@ -234,10 +232,6 @@ class HemsOptionsFlow(OptionsFlowWithReload):
             except ValueError:
                 errors[CAPACITY_TARGET] = "invalid_target"
             errors.update(self._validate_bindings(user_input))
-            try:
-                parse_winter_profile(user_input.get(WINTER_PROFILE))
-            except KeyError, ValueError, TypeError:
-                errors[WINTER_PROFILE] = "invalid_reserves"
             permits = dict(self.config_entry.options.get(NATIVE_PERMITS, {}))
             submitted_fleet = tuple(user_input.get(BATTERY_DEVICES) or ())
             if submitted_fleet != saved_fleet:
@@ -291,18 +285,6 @@ class HemsOptionsFlow(OptionsFlowWithReload):
                     }
                 )
             )
-        period_editors = {}
-        saved = current.get(WINTER_PROFILE, {})
-        for i, (start, reserve) in enumerate(DEFAULT_WINTER, 1):
-            time_key, reserve_key = f"start_{i}", f"reserve_{i}"
-            period_editors[
-                probatio.Required(time_key, default=saved.get(time_key, start.isoformat()))
-            ] = TimeSelector()
-            period_editors[
-                probatio.Required(reserve_key, default=saved.get(reserve_key, reserve))
-            ] = NumberSelector(
-                NumberSelectorConfig(min=10, max=100, step=1, unit_of_measurement="%")
-            )
         native_editors = {}
         for field, key in native_sections.items():
             saved = dict(self.config_entry.options.get(NATIVE_PERMITS, {}).get(key, {}))
@@ -348,9 +330,6 @@ class HemsOptionsFlow(OptionsFlowWithReload):
                 probatio.Optional(BATTERY_DEVICES): _battery_selector(),
                 probatio.Optional(MEASURED_PV): EntitySelector(
                     EntitySelectorConfig(filter={"domain": "sensor", "device_class": "power"})
-                ),
-                probatio.Optional(WINTER_PROFILE): section(
-                    probatio.Schema(period_editors), {"collapsed": True}
                 ),
                 probatio.Optional(LOAD_SOURCES): section(
                     probatio.Schema(load_editors), {"collapsed": True}

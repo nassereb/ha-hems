@@ -14,7 +14,6 @@ from homeassistant.helpers.event import async_track_state_change_event, async_tr
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from .planning.battery import WINTER_PROFILE, ReserveSchedule, parse_winter_profile
 from .models.battery import (
     Battery,
     FleetSnapshot,
@@ -62,7 +61,7 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
             self.telemetry.marstek.names, entry.options
         )
         self.live = LiveControlPipeline(
-            local_tz=local_tz, reserve_schedule=self.reserve_schedule,
+            local_tz=local_tz,
             options=lambda: self.config_entry.options, permissions=permissions,
         )
         adapter = MarstekServiceAdapter(hass, self.telemetry.marstek)
@@ -94,10 +93,6 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
         self._unsubscribers: tuple[Callable[[], None], ...] = ()
         self._scheduled: Handle | None = None
         self._stopped = False
-
-    @property
-    def reserve_schedule(self) -> ReserveSchedule:
-        return parse_winter_profile(self.config_entry.options.get(WINTER_PROFILE))
 
     @callback
     def update_options(self, options: dict[str, Any]) -> None:

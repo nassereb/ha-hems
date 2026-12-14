@@ -12,9 +12,10 @@ if TYPE_CHECKING:
 
 
 def remove_retired_sources(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Remove retired car monitoring bindings and entities."""
+    """Remove retired monitoring and battery policy controls."""
     options = dict(entry.options)
-    for key in ("ev_power", "ev_status"):
+    for key in ("ev_power", "ev_status", "winter_profile", "winter_preservation",
+                "discharge_threshold_w", "discharge_hysteresis_w"):
         options.pop(key, None)
     if options != entry.options:
         hass.config_entries.async_update_entry(entry, options=options)
@@ -23,7 +24,12 @@ def remove_retired_sources(hass: HomeAssistant, entry: ConfigEntry) -> None:
     for entity in er.async_entries_for_config_entry(registry, entry.entry_id):
         if (
             entity.platform == DOMAIN
-            and entity.domain == "sensor"
-            and entity.unique_id == f"{entry.entry_id}_ev_power"
+            and (entity.domain, entity.unique_id) in {
+                (domain, f"{entry.entry_id}_{key}")
+                for domain, key in (
+                    ("sensor", "ev_power"), ("switch", "winter_preservation"),
+                    ("number", "discharge_threshold_w"), ("number", "discharge_hysteresis_w"),
+                )
+            }
         ):
             registry.async_remove(entity.entity_id)

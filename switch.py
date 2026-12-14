@@ -10,7 +10,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import HemsConfigEntry
-from .const import AUTOMATIC_MANAGEMENT, CAPACITY_PROTECTION, DOMAIN, WINTER_PRESERVATION
+from .const import AUTOMATIC_MANAGEMENT, CAPACITY_PROTECTION, DOMAIN
 from .coordinator import HemsCoordinator
 from .control.executor import async_require_admin
 from .control.permissions import Control
@@ -24,7 +24,7 @@ async def async_setup_entry(
             OffPeakTopUpSwitch(entry),
             *(
                 HouseholdSwitch(entry, key)
-                for key in (AUTOMATIC_MANAGEMENT, CAPACITY_PROTECTION, WINTER_PRESERVATION)
+                for key in (AUTOMATIC_MANAGEMENT, CAPACITY_PROTECTION)
             ),
             *(
                 NativeControlSwitch(entry, key, label, scope)

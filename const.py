@@ -16,7 +16,6 @@ DEFAULT_TOP_UP_TARGET_SOC = 40
 AUTOMATIC_MANAGEMENT = "automatic_management"
 OFF_PEAK_TOP_UP = "off_peak_top_up"
 CAPACITY_PROTECTION = "capacity_protection"
-WINTER_PRESERVATION = "winter_preservation"
 
 POWER_UNITS = {"W": 1.0, "kW": 1_000.0}
 ENERGY_UNITS = {"Wh": 1.0, "kWh": 1_000.0}
