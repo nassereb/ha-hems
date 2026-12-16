@@ -1,4 +1,8 @@
-"""Final safety gate for live battery commands."""
+"""Select one battery setting change that is safe and currently authorized.
+
+Checks fresh fleet readings, reserves, native ranges, permissions and shared
+power limits. Returns a proposal and its control scope for the executor to verify.
+"""
 
 from collections.abc import Mapping
 from math import isfinite

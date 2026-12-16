@@ -1,4 +1,8 @@
-"""Fixed-quarter imported energy and latency-aware forecasts; no HA or device APIs."""
+"""Forecast imported energy against a fixed quarter-hour power target.
+
+Combines meter energy and power readings, accounting for reporting delays and
+conflicting sources. Supplies risk and reduction estimates to battery planning.
+"""
 
 from collections import deque
 from dataclasses import dataclass
@@ -22,6 +26,8 @@ _LATENCY_S = 40.0  # Allow for meter reporting, HA processing and battery respon
 
 
 class Risk(StrEnum):
+    """Quarter-hour forecast status, including missing or conflicting evidence."""
+
     WAITING = "waiting"
     STALE = "stale"
     METER_CONFLICT = "meter_conflict"
@@ -31,12 +37,16 @@ class Risk(StrEnum):
 
 
 class EnergySource(StrEnum):
+    """Meter measurement that supplies the quarter's imported-energy estimate."""
+
     COUNTER = "import_counter"
     NATIVE = "native_demand"
 
 
 @dataclass(frozen=True, slots=True)
 class Quarter:
+    """One fixed fifteen-minute import window, identified by its UTC start."""
+
     start: datetime
 
     @property
@@ -52,7 +62,10 @@ def quarter_at(now: datetime) -> Quarter:
 
 @dataclass(frozen=True, slots=True)
 class EnergyEvidence:
-    """Bounds at the receipt time, before projecting unobserved import."""
+    """Lower and upper imported-energy estimates at a source-report time.
+
+    The bounds preserve uncertainty before projecting import since that report.
+    """
 
     low_wh: float
     high_wh: float
@@ -66,6 +79,11 @@ class EnergyEvidence:
 
 @dataclass(frozen=True, slots=True)
 class CapacityAssessment:
+    """A quarter's energy evidence, forecast, remaining budget and required reduction.
+
+    The planner uses its risk and power estimates; sensors expose the same result.
+    """
+
     quarter: Quarter
     target_w: float
     elapsed_s: float
@@ -120,7 +138,11 @@ def _recent(
 
 
 class CapacityEngine:
-    """Retain a counter bracket at the boundary and a short signed-power window."""
+    """Track quarter-hour import and update its forecast as meter readings arrive.
+
+    Retains counter readings around the quarter boundary and recent power history
+    to account for timing uncertainty without counting repeated reports twice.
+    """
 
     def __init__(self, *, target_w: float, local_tz: tzinfo) -> None:
         self.configure_target(target_w)

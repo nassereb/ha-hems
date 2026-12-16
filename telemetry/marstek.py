@@ -1,4 +1,8 @@
-"""Read-only HA bindings for existing Marstek and measured PV entities."""
+"""Resolve existing Marstek entities and normalize battery and PV readings.
+
+Uses registry roles so renamed entities still work. Supplies fresh values,
+native ranges and observed setting changes to the coordinator and control layer.
+"""
 
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -50,7 +54,10 @@ _SETTINGS = {
 
 @dataclass(frozen=True, slots=True)
 class NativeSettingChange:
-    """Observed HA transition, not an execution receipt or a physical verification."""
+    """An observed native-setting transition with its time and attributed source.
+
+    A HA state change is useful for detecting edits but does not confirm execution.
+    """
 
     battery: str
     setting: str
@@ -62,6 +69,11 @@ class NativeSettingChange:
 
 @dataclass(frozen=True, slots=True)
 class TopUpControls:
+    """Bound HA entity IDs for RS485 charging, its power ceiling and SOC target.
+
+    The optional SOC binding may be missing while stop controls remain available.
+    """
+
     control: str
     power: str
     mode: str
@@ -165,7 +177,11 @@ def top_up_soc_range(hass: HomeAssistant, controls: TopUpControls, now: datetime
 
 
 class MarstekTelemetry:
-    """Normalize Home Assistant readbacks. No inferred commissioning flags."""
+    """Read the selected batteries and expose their verified entity bindings.
+
+    Rejects stale or invalid readings, preserves report times, and reports native
+    setting transitions. Firmware behavior permissions are supplied separately.
+    """
 
     def __init__(self, hass: HomeAssistant, options: Mapping[str, Any]) -> None:
         self._hass = hass

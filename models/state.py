@@ -1,4 +1,8 @@
-"""Immutable live control results and measured observations."""
+"""The evaluated HEMS state published by the coordinator.
+
+Keeps meter/capacity observations alongside live control results so HA entities
+can explain planned actions separately from measured battery output.
+"""
 
 from dataclasses import dataclass
 from datetime import datetime
@@ -15,7 +19,10 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class LiveControlResult:
-    """Live planner result and current authority; delivered power is measured separately."""
+    """The current live plan and approved discharge envelope after evaluation.
+
+    Authority describes what control may request; actual power comes from readings.
+    """
 
     armed: bool = False
     plan: BatteryPlan | None = None
@@ -24,7 +31,11 @@ class LiveControlResult:
 
 @dataclass(frozen=True, slots=True)
 class HemsState:
-    """Published measurements and real control results."""
+    """One published evaluation shared by sensors and diagnostics.
+
+    Includes source readings, the quarter forecast, control results and recent
+    setting changes, with timestamps for the evaluation and last usable meter data.
+    """
 
     meter: MeterSnapshot
     capacity: CapacityAssessment

@@ -1,4 +1,8 @@
-"""Read-only live control decisions and meter telemetry."""
+"""Expose HEMS measurements, forecasts and control explanations as HA sensors.
+
+Reads the coordinator's evaluated state and manager status, with attributes for
+per-battery targets and readbacks. Sensor access does not dispatch device commands.
+"""
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -29,6 +33,8 @@ from .control.permissions import Permission
 
 @dataclass(frozen=True, kw_only=True)
 class HemsSensorDescription(SensorEntityDescription):
+    """HA sensor metadata paired with a function that reads one HemsState value."""
+
     value: Callable[[HemsState], float | str | datetime | None]
 
 
@@ -239,7 +245,11 @@ async def async_setup_entry(
 
 
 class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
-    """One read-only value of the HEMS snapshot."""
+    """Present one HEMS value with the related status and diagnostic attributes.
+
+    Strategy and management sensors use the manager's current control state;
+    measured values come from the published coordinator snapshot.
+    """
 
     _attr_has_entity_name = True
     _unrecorded_attributes = frozenset(

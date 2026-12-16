@@ -1,4 +1,8 @@
-"""Remove retired HEMS bindings and entities when an existing installation loads."""
+"""Remove obsolete HEMS options and entities during integration startup.
+
+Cleans up retired EV monitoring and winter/threshold controls from older versions
+using known HEMS entity identities, leaving current controls and readings in place.
+"""
 
 from typing import TYPE_CHECKING
 

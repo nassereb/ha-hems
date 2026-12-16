@@ -1,4 +1,7 @@
-"""Configuration and telemetry constants."""
+"""Shared configuration keys, defaults, source roles and unit conversions.
+
+Keeps setup forms, settings and telemetry adapters aligned on the same identifiers.
+"""
 
 from dataclasses import dataclass
 from datetime import timedelta
@@ -29,7 +32,7 @@ TARIFF_REGISTER = "tariff_register"
 
 @dataclass(frozen=True, slots=True)
 class MeterInput:
-    """A read-only entity role and its discovery suggestion."""
+    """A meter source role, suggested entity ID and required sensor device class."""
 
     suggested: str
     device_class: str

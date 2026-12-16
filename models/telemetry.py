@@ -1,4 +1,8 @@
-"""One immutable collection of normalized source readings."""
+"""Group the telemetry collected for one coordinator evaluation.
+
+This input snapshot precedes forecasting and planning; HemsState holds the
+subsequent evaluated result presented to Home Assistant.
+"""
 
 from dataclasses import dataclass
 from datetime import datetime
@@ -10,7 +14,10 @@ from .readings import MeterSnapshot, Reading
 
 @dataclass(frozen=True, slots=True)
 class TelemetrySnapshot:
-    """Read at one evaluation time; each reading retains its actual report time."""
+    """Meter, battery, appliance and PV inputs collected in one read pass.
+
+    observed_at marks collection; each reading retains its own source report time.
+    """
 
     observed_at: datetime
     meter: MeterSnapshot

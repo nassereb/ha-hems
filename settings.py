@@ -1,4 +1,8 @@
-"""Validated HEMS settings. None can grant electrical or firmware permission."""
+"""Define and validate household policy settings and their defaults.
+
+Used by configuration forms, number entities and planning. Policy values select
+desired behavior; permissions separately decide which native controls may run.
+"""
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -14,6 +18,8 @@ from .const import (
 
 @dataclass(frozen=True, slots=True)
 class NumberSetting:
+    """Default, bounds and unit for one whole-number household setting."""
+
     default: int
     low: int
     high: int
@@ -47,12 +53,20 @@ NUMBERS = {
 
 @dataclass(frozen=True, slots=True)
 class UnitCaps:
+    """Per-battery power allowances supplied to the planner for this policy."""
+
     charge_w: int = UNIT_LIMIT_W
     discharge_w: int = UNIT_LIMIT_W
 
 
 @dataclass(frozen=True, slots=True)
 class BatteryPolicy:
+    """Household reserve, solar target and per-battery allocation limits.
+
+    Validates option combinations, including the minimum charge retained for
+    peak support relative to the ordinary household reserve.
+    """
+
     peak_soc_reserve: int = 20
     solar_soc_target: int = SOLAR_SOC
     emergency_soc_reserve: int = EMERGENCY_SOC

@@ -1,4 +1,8 @@
-"""Commissioning evidence for the UI and a redacted HA diagnostic download."""
+"""Explain source readiness, battery readbacks and control decisions.
+
+Provides bounded summaries for HA entities and a redacted diagnostics download,
+keeping current observations distinct from previously usable battery readings.
+"""
 
 from datetime import datetime
 from typing import TYPE_CHECKING

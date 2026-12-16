@@ -1,4 +1,8 @@
-"""Connect the meter and batteries; keep installer settings separate from arming."""
+"""Home Assistant setup and options forms for sources, policy and approvals.
+
+Validates meter/appliance bindings, selected batteries and commissioning evidence.
+Runtime control remains a separate choice made through HEMS entities.
+"""
 
 from collections.abc import Mapping
 from dataclasses import asdict
@@ -98,7 +102,11 @@ def _meter_suggestions(hass: HomeAssistant) -> dict[str, str]:
 
 
 class HemsConfigFlow(ConfigFlow, domain=DOMAIN):
-    """Allow one HEMS controller, with explicit bindings independent of entity names."""
+    """Create or reconfigure the single HEMS integration and its meter bindings.
+
+    Suggests discovered sources and validates explicit mappings, including renamed
+    entities; changing bindings clears saved control approvals and enable choices.
+    """
 
     VERSION = 1
 
@@ -219,7 +227,11 @@ def _valid_fleet(hass: HomeAssistant, devices: list[str]) -> bool:
 
 
 class HemsOptionsFlow(OptionsFlowWithReload):
-    """Set mappings, policy and verified commissioning evidence, never runtime arming."""
+    """Edit battery/appliance selections, household policy and commissioning checks.
+
+    Stores configuration for the coordinator and permission layer. These forms
+    do not directly arm a native control session.
+    """
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}

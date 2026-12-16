@@ -1,4 +1,8 @@
-"""Validate release metadata and build the integration-only Marketplace ZIP."""
+"""Build the integration-only Marketplace ZIP in the GitHub release workflow.
+
+Validates metadata, Python/JSON files and brand assets before packaging runtime
+files. Local package tests exercise the builder with temporary archives only.
+"""
 
 import argparse
 import json

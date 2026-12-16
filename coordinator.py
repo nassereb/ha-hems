@@ -1,4 +1,8 @@
-"""Observe existing HA entities and reconcile opt-in native control."""
+"""Connect source readings, capacity forecasts, battery control and HA state.
+
+Coordinates each evaluation and publishes HemsState to entities. Native commands
+re-enter through fresh telemetry checks rather than relying on a cached display.
+"""
 
 import logging
 from asyncio import Handle
@@ -47,7 +51,11 @@ _RECENT_NATIVE_CHANGES = 8
 
 
 class HemsCoordinator(DataUpdateCoordinator[HemsState]):
-    """Coalesce related state updates; use a timer for freshness reconciliation."""
+    """Own the running HEMS components and coordinate their lifecycle.
+
+    Coalesces entity updates, rechecks freshness on a timer, and applies option
+    changes before publishing the latest readings, forecast and control results.
+    """
 
     def __init__(self, hass: HomeAssistant, entry: HemsConfigEntry) -> None:
         super().__init__(hass, _LOGGER, config_entry=entry, name=DOMAIN, always_update=False)

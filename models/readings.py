@@ -1,4 +1,8 @@
-"""Normalized, immutable HEMS telemetry with no Home Assistant dependencies."""
+"""Timestamped measurements shared by telemetry, forecasting and control.
+
+Preserves source report times for freshness checks and provides unit conversion
+that rejects invalid values instead of turning missing data into zero.
+"""
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -7,7 +11,10 @@ from math import isfinite
 
 @dataclass(frozen=True, slots=True)
 class Reading[T]:
-    """A source value and the time it was reported, not when it last changed."""
+    """A source value and its report time, used to check age and clock alignment.
+
+    A repeated value can still be fresh; report time is distinct from change time.
+    """
 
     value: T
     reported_at: datetime
@@ -20,7 +27,11 @@ class Reading[T]:
 
 @dataclass(frozen=True, slots=True)
 class MeterSnapshot:
-    """Signed grid W, monotonic import-only Wh, and optional meter diagnostics."""
+    """The grid meter inputs used for quarter-hour forecasting and display.
+
+    Power is signed W; cumulative imported energy is import-only Wh. Native
+    demand, monthly peak and tariff readings are optional.
+    """
 
     power: Reading[float] | None
     imported_energy: Reading[float] | None

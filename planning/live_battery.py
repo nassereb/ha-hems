@@ -1,4 +1,8 @@
-"""Live battery targets with observed allocation preferences."""
+"""Choose battery power targets for the current household situation.
+
+Uses the shared battery calculations with live allocation preferences, including
+charge level and existing native discharge caps. Returns targets for safety checks.
+"""
 
 from ..control.permissions import SITE_SOLAR_LIMIT_W, SOLAR_LIMIT_W
 from ..models.battery import Battery, FleetSnapshot, Target
@@ -6,7 +10,11 @@ from .battery import _BatteryPlanner
 
 
 class LiveBatteryPlanner(_BatteryPlanner):
-    """Plan native targets; command selection remains in the live safety gate."""
+    """Prefer fuller batteries for discharge while keeping allocations stable.
+
+    Existing native discharge caps influence selection; the control pipeline
+    decides which resulting target can become a command.
+    """
 
     unit_charge_limit_w = SOLAR_LIMIT_W
     fleet_charge_limit_w = SITE_SOLAR_LIMIT_W

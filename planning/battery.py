@@ -1,4 +1,8 @@
-"""Battery calculations and history for real control."""
+"""Calculate battery targets for household demand, solar surplus and peak support.
+
+Combines reserves and power limits into a fleet plan, remembering previous
+allocations to reduce switching. The control layer validates and executes it.
+"""
 
 from abc import ABC, abstractmethod
 from dataclasses import replace
@@ -60,7 +64,11 @@ def _discharge_cutoff(battery: Battery, reserve: int) -> int | None:
 
 
 class _BatteryPlanner(ABC):
-    """Shared reserve, demand, and allocation calculations for explicit planners."""
+    """Apply battery policy and distribute power across eligible units.
+
+    Subclasses choose allocation order; this base retains prior targets and
+    handles reserves, missing readings and conflicting battery flows.
+    """
 
     unit_charge_limit_w: int
     fleet_charge_limit_w: int

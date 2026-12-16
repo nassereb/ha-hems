@@ -1,4 +1,8 @@
-"""Read-only HA bindings for Home Connect and power-only appliance monitors."""
+"""Read optional household appliance sensors for monitoring.
+
+Maps washer operation states and appliance power readings into shared records.
+These observations do not grant appliance-control authority or drive battery plans.
+"""
 
 from collections.abc import Mapping
 from datetime import datetime, timedelta
@@ -30,7 +34,10 @@ _WASHER = {
 
 
 class ApplianceTelemetry:
-    """Read configured appliance power and status sensors for monitoring."""
+    """Collect configured washer, dishwasher and dryer observations.
+
+    Normalizes supported status text and power units while retaining missing data.
+    """
 
     def __init__(self, hass: HomeAssistant, options: Mapping[str, Any]) -> None:
         self._hass = hass

@@ -1,4 +1,8 @@
-"""Orchestrate live battery planning and the final native safety gate."""
+"""Connect live battery planning to permission and safety checks.
+
+Adds configured capabilities to fresh readings, calculates targets, and selects
+the next allowed native setting change. Top-up ownership blocks discharge dispatch.
+"""
 
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -26,7 +30,11 @@ CAPACITY_RISK = {Risk.AT_RISK, Risk.UNAVOIDABLE}
 
 
 class LiveControlPipeline:
-    """Own live policy history; executor callbacks always recheck fresh inputs."""
+    """Maintain the live planner and prepare candidates for the native executor.
+
+    Builds fleet snapshots and applies current permissions again before dispatch,
+    so a queued plan cannot bypass a changed setting or active top-up handoff.
+    """
 
     def __init__(
         self,

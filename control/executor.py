@@ -1,4 +1,8 @@
-"""Serialized, opt-in native Marstek writes through HA's existing entity services."""
+"""Send authorized Marstek settings through Home Assistant and verify readbacks.
+
+The adapter restricts service targets and values. The native executor serializes
+commands and journals uncertainty so an interrupted write requires reconciliation.
+"""
 
 import asyncio
 import logging
@@ -81,7 +85,11 @@ def _signature(b: Battery) -> tuple:
 
 
 class MarstekServiceAdapter:
-    """Translate only explicitly allowed native writes; never use raw registers."""
+    """Translate validated battery changes into existing HA entity services.
+
+    Rechecks entity bindings and allowed values for ordinary control, native SOC
+    charging and the Self Consumption handoff; does not write raw registers.
+    """
 
     def __init__(self, hass: HomeAssistant, telemetry: MarstekTelemetry) -> None:
         self._hass = hass
@@ -237,6 +245,8 @@ class MarstekServiceAdapter:
 
 @dataclass(frozen=True, slots=True)
 class Pending:
+    """A proposed write and the baseline that must still hold before sending it."""
+
     proposal: Proposal
     scope: Control
     before: int | float | WorkMode
@@ -247,7 +257,12 @@ class Pending:
 
 
 class NativeExecutor:
-    """Never replay or guess rollback. Ownership is explicit and never restored on startup."""
+    """Execute one native setting change at a time and confirm fresh readback.
+
+    Tracks armed scopes, expected settings and a persistent command journal.
+    Uncertain writes require reconciliation rather than blind replay or rollback;
+    OffPeakTopUp manages its own charging and release retries separately.
+    """
 
     def __init__(
         self,

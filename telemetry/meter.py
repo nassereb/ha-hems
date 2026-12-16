@@ -1,4 +1,8 @@
-"""Read and normalize the configured grid meter entities."""
+"""Read configured grid meter entities into forecasting inputs.
+
+Converts power to W and import energy to Wh while preserving sign and report
+times. Missing, invalid or stale values remain unavailable to the capacity engine.
+"""
 
 from collections.abc import Mapping
 from datetime import datetime
@@ -15,7 +19,10 @@ from .marstek import fresh_state
 
 
 class MeterTelemetry:
-    """Keep meter units, sign conventions, and freshness checks at the read boundary."""
+    """Apply meter bindings, unit conversion and freshness checks in one place.
+
+    read() returns the grid/import inputs and available demand, peak and tariff data.
+    """
 
     def __init__(self, hass: HomeAssistant, bindings: Mapping[str, str]) -> None:
         self._hass = hass

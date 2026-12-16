@@ -1,4 +1,8 @@
-"""Commissioned limits and independent, session-only native command scopes."""
+"""Describe which battery controls the installation has approved.
+
+Combines owner approvals, commissioning checks and unit/site power ceilings.
+The manager and safety gate use these permissions before allowing native writes.
+"""
 
 from __future__ import annotations
 
@@ -15,6 +19,8 @@ OWNER_CAPACITY_FLOOR_PCT = EMERGENCY_SOC
 
 
 class Control(StrEnum):
+    """An independently authorized action, such as discharge or peak support."""
+
     DISCHARGE = "discharge"
     CHARGE = "charge"
     MODE = "mode"
@@ -51,6 +57,12 @@ CHECKS = (
 
 @dataclass(frozen=True, slots=True)
 class Permission:
+    """One battery's configured approvals, verified behaviors and power ceilings.
+
+    allows() resolves these checks into control scopes; a household preference
+    alone cannot grant an unapproved capability.
+    """
+
     unit_discharge_w: int = 0
     site_discharge_w: int = 0
     unit_charge_w: int = 0

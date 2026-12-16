@@ -1,4 +1,8 @@
-"""Household battery controls and advanced per-battery permissions."""
+"""Expose household enable choices and per-battery control scopes as HA switches.
+
+Routes actions through the manager's permission checks. Household choices persist;
+advanced per-battery control scopes are armed only for the current session.
+"""
 
 from typing import Any
 
@@ -36,6 +40,8 @@ async def async_setup_entry(
 
 
 class HouseholdSwitch(CoordinatorEntity[HemsCoordinator], SwitchEntity):
+    """Enable automatic discharge management or the capacity-protection preference."""
+
     _attr_has_entity_name = True
 
     def __init__(self, entry: HemsConfigEntry, key: str) -> None:
@@ -71,7 +77,11 @@ class HouseholdSwitch(CoordinatorEntity[HemsCoordinator], SwitchEntity):
 
 
 class OffPeakTopUpSwitch(CoordinatorEntity[HemsCoordinator], SwitchEntity):
-    """Persist the operator's top-up choice across restarts and reloads."""
+    """Enable native SOC top-up and show its active battery, target and power.
+
+    Persists the household choice; the top-up controller handles eligibility,
+    charging supervision and verified release.
+    """
 
     _attr_has_entity_name = True
     _attr_name = "Off-peak battery top-up"
@@ -121,7 +131,10 @@ _LABEL = {
 
 
 class NativeControlSwitch(CoordinatorEntity[HemsCoordinator], SwitchEntity):
-    """Explicit session arming for one commissioned capability on one bound unit."""
+    """Arm one approved control scope for one battery during the current session.
+
+    The manager checks commissioning evidence and current readbacks before arming.
+    """
 
     _attr_has_entity_name = True
     _attr_entity_category = EntityCategory.CONFIG

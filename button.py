@@ -1,4 +1,8 @@
-"""Operator reconciliation of uncertain native writes, without issuing any writes."""
+"""Expose explicit stop and command-reconciliation actions as HA buttons.
+
+Stop HEMS disarms management and asks top-up to release its battery. Acknowledge
+clears an uncertain native-command record after inspection, without replaying it.
+"""
 
 from homeassistant.components.button import ButtonEntity
 from homeassistant.const import EntityCategory
@@ -28,6 +32,8 @@ async def async_setup_entry(
 
 
 class StopHems(CoordinatorEntity[HemsCoordinator], ButtonEntity):
+    """Save both household controls as off and start releasing any active top-up."""
+
     _attr_has_entity_name = True
     _attr_translation_key = "stop_hems"
 
@@ -43,6 +49,11 @@ class StopHems(CoordinatorEntity[HemsCoordinator], ButtonEntity):
 
 
 class NativeReconciliation(CoordinatorEntity[HemsCoordinator], ButtonEntity):
+    """Acknowledge one battery's uncertain command after an administrator checks it.
+
+    Clears the reconciliation block without resending the command or directly arming.
+    """
+
     _attr_has_entity_name = True
     _attr_entity_category = EntityCategory.CONFIG
 

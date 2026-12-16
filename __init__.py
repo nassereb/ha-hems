@@ -1,4 +1,8 @@
-"""Home Energy Management System with persistent household control preferences."""
+"""Home Assistant entry point for the HEMS integration.
+
+Creates the coordinator, loads command-reconciliation state, registers entity
+platforms, and manages startup/shutdown listeners and active control tasks.
+"""
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform

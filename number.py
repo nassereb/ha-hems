@@ -1,4 +1,8 @@
-"""Editable live HEMS policy settings."""
+"""Expose editable household policy settings as Home Assistant number entities.
+
+Uses settings.py for defaults and validation, then asks the coordinator to save
+and apply changes to reserves, capacity targets and off-peak charging preferences.
+"""
 
 from homeassistant.components.number import NumberEntity, NumberMode
 from homeassistant.const import EntityCategory
@@ -25,6 +29,8 @@ async def async_setup_entry(
 
 
 class HemsNumber(CoordinatorEntity[HemsCoordinator], NumberEntity):
+    """Display one saved numeric option and validate edits before applying them."""
+
     _attr_has_entity_name = True
     _attr_entity_category = EntityCategory.CONFIG
     _attr_mode = NumberMode.BOX

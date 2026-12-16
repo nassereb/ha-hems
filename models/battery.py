@@ -1,4 +1,8 @@
-"""Normalized fleet inputs and declarative proposals, with no service-call payloads."""
+"""Shared battery readings, capabilities and planning results.
+
+Separates observed state from desired targets and proposed setting changes.
+Telemetry, planning and control use these records without HA service payloads.
+"""
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -20,17 +24,23 @@ SELF_CONSUMPTION_HEADROOM_W = 200
 
 
 class WorkMode(StrEnum):
+    """Native Marstek operating modes, using the integration's option values."""
+
     SELF = "anti_feed"
     MANUAL = "manual"
     TRADE = "trade_mode"
 
 
 class GridMethod(StrEnum):
+    """Native mechanisms that can represent a bounded grid-charging lease."""
+
     SCHEDULE = "bounded_schedule"
     MANUAL = "expiring_manual"
 
 
 class Strategy(StrEnum):
+    """The planner's household operating decision, also exposed in HA status."""
+
     NOT_CONFIGURED = "not_configured"
     DEGRADED = "degraded"
     PRESERVE = "preserve"
@@ -43,6 +53,8 @@ class Strategy(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class NativeRange:
+    """A setting's supported minimum, maximum and increment for safe rounding."""
+
     minimum: int
     maximum: int
     step: int
@@ -61,7 +73,11 @@ class NativeRange:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Capabilities:
-    """Entity availability is separate from tested firmware behavior."""
+    """Available settings and the battery behaviors approved for control.
+
+    Telemetry supplies native ranges; the live pipeline adds behavior flags from
+    configured permissions. An exposed entity alone does not prove its behavior.
+    """
 
     self_mode: bool = False
     charge_w: NativeRange | None = None
@@ -92,6 +108,8 @@ class Capabilities:
 
 @dataclass(frozen=True, slots=True)
 class GridLease:
+    """Power and expiry for an independently verified native grid-charge lease."""
+
     method: GridMethod
     watts: int
     expires_at: datetime
@@ -99,6 +117,12 @@ class GridLease:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Battery:
+    """One battery's usable readings and capabilities at an evaluation.
+
+    AC power is positive for discharge and negative for charging. Missing values
+    stay None so planning and control can distinguish them from real zeroes.
+    """
+
     key: str
     capabilities: Capabilities
     soc: float | None = None
@@ -113,7 +137,10 @@ class Battery:
 
 @dataclass(frozen=True, slots=True)
 class SiteLimits:
-    """Approved ceilings include all affected circuits/PV. None means unverified."""
+    """Installation power ceilings and approval for batteries to share P1 control.
+
+    Limits include affected circuits and PV; None means the ceiling is unverified.
+    """
 
     discharge_w: int | None = None
     charge_w: int | None = None
@@ -122,6 +149,8 @@ class SiteLimits:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class FleetSnapshot:
+    """Battery, grid and capacity inputs evaluated together for a live decision."""
+
     now: datetime
     batteries: tuple[Battery, ...] = ()
     grid: Reading[float] | None = None
@@ -150,6 +179,8 @@ def underlying_net_demand(s: FleetSnapshot) -> float | None:
 
 @dataclass(frozen=True, slots=True)
 class Target:
+    """Desired reserve and power allocation for one battery, before command checks."""
+
     key: str
     reserve: int
     discharge_w: int = 0
@@ -161,6 +192,8 @@ class Target:
 
 
 class Setting(StrEnum):
+    """Semantic setting names used to bind proposals to native battery controls."""
+
     CHARGE_W = "max_charge_power"
     DISCHARGE_W = "max_discharge_power"
     CHARGE_SOC = "charging_cutoff_capacity"
@@ -172,6 +205,8 @@ class Setting(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class Proposal:
+    """One requested battery setting change, still subject to executor checks."""
+
     battery: str
     setting: Setting
     value: int | WorkMode | GridLease | None
@@ -179,6 +214,12 @@ class Proposal:
 
 @dataclass(frozen=True, slots=True)
 class BatteryPlan:
+    """A strategy with per-battery targets and reasons that limit execution.
+
+    Targets describe policy intent; they do not prove a command was sent or that
+    the battery delivered the requested power.
+    """
+
     strategy: Strategy
     net_demand_w: float | None = None
     reserve: int | None = None

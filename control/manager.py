@@ -1,4 +1,8 @@
-"""Manage operator authority, battery permissions, and control status."""
+"""Translate household controls into battery authority and readable status.
+
+Persists on/off preferences, resumes approved controls when ready, and coordinates
+permissions with the native executor and the separate top-up controller.
+"""
 
 import logging
 from collections.abc import Callable, Iterable, Mapping
@@ -30,7 +34,11 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class BatteryControlManager:
-    """Persist household choices; native safety and confirmation stay in the executor."""
+    """Handle enable, stop, acknowledgement and status requests from HA entities.
+
+    Owns saved household intent and per-battery permissions; the executor handles
+    individual writes and their confirmation.
+    """
 
     def __init__(
         self,

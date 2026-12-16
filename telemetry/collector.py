@@ -1,4 +1,8 @@
-"""Collect HEMS input measurements through a single read-only boundary."""
+"""Collect meter, battery, appliance and PV inputs in one read pass.
+
+Combines source adapters into a TelemetrySnapshot for the coordinator and fresh
+executor prechecks, preserving each source's timestamps and freshness limits.
+"""
 
 from collections.abc import Mapping
 from datetime import datetime
@@ -13,7 +17,10 @@ from .meter import MeterTelemetry
 
 
 class HemsTelemetry:
-    """Own the source adapters; read() always collects current entity states."""
+    """Own source adapters and the union of entity IDs HEMS should listen to.
+
+    Each read() collects current HA states rather than returning a cached snapshot.
+    """
 
     def __init__(
         self,

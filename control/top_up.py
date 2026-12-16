@@ -1,4 +1,8 @@
-"""Optional overnight charging, separate from the discharge policy."""
+"""Supervise optional off-peak charging through Marstek's native SOC target.
+
+Charges one battery per balancing step when grid headroom allows, then verifies
+the return to Self Consumption. Failed releases retain ownership and retry.
+"""
 
 import asyncio
 import logging
@@ -42,6 +46,8 @@ def off_peak(now: datetime, local_tz: tzinfo) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class TopUpFrame:
+    """Battery readings, grid headroom and native-control activity for one check."""
+
     now: datetime
     batteries: tuple[Battery, ...]
     grid: Reading[float] | None
@@ -86,7 +92,11 @@ class _PauseTopUp(Exception):
 
 
 class OffPeakTopUp:
-    """Run at most one top-up; resolve active overrides before starting another."""
+    """Own a charging step from native target setup through verified release.
+
+    Watches power, SOC and headroom while Marstek charges. Recovery retries keep
+    other battery commands blocked until the handoff is confirmed.
+    """
 
     def __init__(
         self,
