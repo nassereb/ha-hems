@@ -1,6 +1,7 @@
 """Optional overnight charging, separate from the discharge policy."""
 
 import asyncio
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, tzinfo
@@ -16,7 +17,9 @@ from ..const import (
     METER_MAX_AGE, TOP_UP_POWER, TOP_UP_TARGET,
 )
 from ..settings import NUMBERS
-from ..telemetry.marstek import TOP_UP_MAX_AGE, MarstekTelemetry, TopUpControls, fresh_state
+from ..telemetry.marstek import (
+    TOP_UP_MAX_AGE, MarstekTelemetry, TopUpControls, fresh_state, top_up_soc_range,
+)
 from ..models.readings import Reading
 from .executor import MarstekServiceAdapter
 
@@ -27,6 +30,8 @@ _RELEASE_SETTLE = timedelta(seconds=2)
 _STOP_BUFFER = timedelta(seconds=30)
 _WRITE_TIMEOUT = 15
 _READ_TIMEOUT = 35
+_RETRY_DELAYS = (30, 60, 120, 300)
+_LOGGER = logging.getLogger(__name__)
 
 
 def off_peak(now: datetime, local_tz: tzinfo) -> bool:
@@ -102,12 +107,16 @@ class OffPeakTopUp:
         self._configured_charge_w = NUMBERS[TOP_UP_POWER].validate(charge_w)
         self._target_soc = NUMBERS[TOP_UP_TARGET].validate(target_soc)
         self._session_charge_w: int | None = None
+        self.native_target_soc: int | None = None
         self._bindings: dict[str, TopUpControls] = {}
         self._frame: TopUpFrame | None = None
         self._reports = asyncio.Event()
         self._task: asyncio.Task | None = None
         self._owned: str | None = None
         self._blocked = False
+        self._retry_after: datetime | None = None
+        self._release_failures = 0
+        self._recovery_alerted = False
         self.temporary_charge_limit: tuple[str, int, int] | None = None
         self._mode_handover: tuple[str, WorkMode, Context] | None = None
         self._closed = False
@@ -158,14 +167,11 @@ class OffPeakTopUp:
             raise HomeAssistantError("Enable the three RS485 charging entities on all batteries")
         if self._closed:
             raise HomeAssistantError("HEMS is shutting down")
-        if restoring and any(
-            self._value(b.control, dt_util.utcnow()) != "off" for b in bindings.values()
-        ):
-            raise HomeAssistantError("Waiting for RS485 overrides to clear after restart")
         self._bindings = bindings
-        self._blocked = False
+        # Rearming must not erase a pending release or its retry delay.
         self.enabled = True
-        self.status = "Waiting for off-peak charging"
+        if self._retry_after is None:
+            self.status = "Waiting for off-peak charging"
         self._changed()
 
     def disable(self) -> None:
@@ -207,23 +213,15 @@ class OffPeakTopUp:
         self._reports.set()
         if self._closed or self._task:
             return
-        if self._owned is not None and not self.enabled:
-            controls = self._bindings[self._owned]
-            unit = frame.battery(self._owned)
-            if (
-                self._value(controls.control, frame.now) == "off"
-                and unit is not None
-                and unit.mode is WorkMode.SELF
-                and unit.ac is not None
-                and unit.ac.value >= -IDLE_W
-            ):
-                self._owned = None
-                self._session_charge_w = None
-                self.temporary_charge_limit = None
-                self.status = "Off"
+        if self._retry_after is not None and frame.now < self._retry_after:
             return
-        if not self.enabled or self._blocked:
+        if not self.enabled and self._owned is None:
             return
+        if self._owned is None and any(b.soc_target is None for b in self._bindings.values()):
+            # An entity enabled after HEMS startup can become ready without a toggle.
+            bindings = self._telemetry.top_up_controls()
+            if len(bindings) == 3:
+                self._bindings = bindings
         # Taking control is explicit: when On, stop an existing override rather than
         # rejecting enable or assuming its power/mode already matches a HEMS charge.
         overrides = {key: self._value(b.control, frame.now) for key, b in self._bindings.items()}
@@ -239,8 +237,13 @@ class OffPeakTopUp:
                 self._recover(recovery), "HEMS reconcile top-up"
             )
             return
+        self._blocked = False
+        self._retry_after = None
         if any(value != "off" for value in overrides.values()):
             self.status = "Waiting for RS485 readings"
+            return
+        if any(b.soc_target is None for b in self._bindings.values()):
+            self.status = "Waiting for Marstek Charge to SOC; enable it on each battery"
             return
         choice = next_battery(frame.batteries, self.target_soc)
         if (
@@ -262,6 +265,14 @@ class OffPeakTopUp:
             self.status = "Waiting for batteries to be idle"
         else:
             key, goal = choice
+            native = top_up_soc_range(self._hass, self._bindings[key], frame.now)
+            if native is None:
+                self.status = "Waiting for Marstek Charge to SOC; enable it on each battery"
+                return
+            goal = native.below(goal)
+            if goal is None or goal <= frame.battery(key).soc:
+                self.status = "Top-up target is outside the battery's Charge to SOC range"
+                return
             self._session_charge_w = self._configured_charge_w
             self._owned = key
             self.status = "Starting top-up"
@@ -291,7 +302,7 @@ class OffPeakTopUp:
     def _in_window(self, now: datetime) -> bool:
         return off_peak(now, self._local_tz) and off_peak(now + _STOP_BUFFER, self._local_tz)
 
-    def _may_continue(self, key: str | None = None) -> bool:
+    def _may_continue(self, key: str | None = None, *, at_target: bool = False) -> bool:
         frame = self._frame
         now = dt_util.utcnow()
         if (
@@ -303,13 +314,16 @@ class OffPeakTopUp:
         ):
             return False
         unit = frame.battery(key) if key else None
-        if unit is not None and unit.soc is not None and unit.soc >= self.target_soc:
+        if not at_target and unit is not None and unit.soc is not None and unit.soc >= self.target_soc:
             return False
+        if self.native_target_soc is not None and self.native_target_soc > self.target_soc:
+            return False  # Replace a higher native target before allowing further charging.
         charging = max(0, -unit.ac.value) if unit is not None and unit.ac is not None else 0
         return frame.has_headroom(now, charging, charge_w=self.charge_w)
 
     async def _wait(
-        self, check: Callable[[], bool], key: str | None = None, limit: int | None = None
+        self, check: Callable[[], bool], key: str | None = None, limit: int | None = None,
+        *, at_target: bool = False,
     ) -> None:
         async with asyncio.timeout(_READ_TIMEOUT):
             while True:
@@ -317,7 +331,7 @@ class OffPeakTopUp:
                     self._check_ac_limit(key)
                     if limit is not None and not self._charge_ceiling_is_set(key, limit):
                         raise HomeAssistantError("Native charge ceiling changed or went stale")
-                if self._closed or key is not None and not self._may_continue(key):
+                if self._closed or key is not None and not self._may_continue(key, at_target=at_target):
                     raise _PauseTopUp
                 if check():
                     return
@@ -371,12 +385,43 @@ class OffPeakTopUp:
     async def _recover(self, key: str) -> None:
         try:
             await self._release(key, self._bindings[key])
-        except HomeAssistantError, TimeoutError, _PauseTopUp:
-            self._blocked = True
-            self.status = "Could not confirm charging stopped; check RS485"
+        except (HomeAssistantError, TimeoutError, _PauseTopUp) as err:
+            await self._retry_release(key, err)
         finally:
             self._task = None
             self._changed()
+
+    async def _notification(self, key: str, message: str | None, *, conflict: bool = False) -> None:
+        """Report persistent faults without allowing alert delivery to block recovery."""
+        service = "dismiss" if message is None else "create"
+        data = {"notification_id": f"hems_top_up_{'limit' if conflict else 'release'}_{key}"}
+        if message is not None:
+            data.update(title="HEMS battery top-up", message=message)
+        if not self._hass.services.has_service("persistent_notification", service):
+            return
+        try:
+            async with asyncio.timeout(_WRITE_TIMEOUT):
+                await self._hass.services.async_call(
+                    "persistent_notification", service, data, blocking=True
+                )
+        except (HomeAssistantError, TimeoutError):
+            _LOGGER.warning("Could not update HEMS top-up notification for %s", key)
+
+    async def _retry_release(self, key: str, err: Exception) -> None:
+        """Retain ownership and retry stops even outside charging hours or when disabled."""
+        self._release_failures += 1
+        delay = _RETRY_DELAYS[min(self._release_failures - 1, len(_RETRY_DELAYS) - 1)]
+        self._retry_after = dt_util.utcnow() + timedelta(seconds=delay)
+        self._blocked = True
+        self.status = f"Could not confirm charging stopped; retrying in {delay}s"
+        _LOGGER.warning("Top-up release unconfirmed for %s (%s); retrying in %ss",
+                        key, type(err).__name__, delay)
+        if self._release_failures >= 3 and not self._recovery_alerted:
+            self._recovery_alerted = True
+            name = self._telemetry.names.get(key, key)
+            await self._notification(key, f"Could not confirm charging stopped on {name}. "
+                                     "Check RS485 and battery settings. HEMS is retrying "
+                                     "automatically and will not charge another battery meanwhile.")
 
     async def _set_handover_mode(self, key: str, controls: TopUpControls, mode: WorkMode) -> None:
         entity = self._telemetry.control_entity(key, "user_work_mode")
@@ -409,12 +454,23 @@ class OffPeakTopUp:
             finally:
                 self._mode_handover = None
         after = await self._write(key, controls, controls.control, "turn_off")
-        await self._wait(
-            lambda: (
-                self._confirmed(controls.control, "off", after + _RELEASE_SETTLE)
+        try:
+            await self._wait(
+                lambda: self._confirmed(controls.control, "off", after + _RELEASE_SETTLE)
+            )
+            # A failed handover may have left HEMS's intermediate Manual mode behind.
+            unit = self._frame.battery(key) if self._frame else None
+            if unit is not None and unit.mode is WorkMode.MANUAL:
+                await self._set_handover_mode(key, controls, WorkMode.SELF)
+            mode_entity = self._telemetry.control_entity(key, "user_work_mode")
+            await self._wait(
+                lambda: self._confirmed(controls.control, "off", after + _RELEASE_SETTLE)
+                and mode_entity is not None
+                and self._confirmed(mode_entity, WorkMode.SELF.value, after)
                 and self._power_confirmed(key, after, charging=False)
             )
-        )
+        finally:
+            self._mode_handover = None
         if self.temporary_charge_limit is not None:
             _, previous, temporary = self.temporary_charge_limit
             reported = self._value(controls.charge_limit, dt_util.utcnow())
@@ -434,11 +490,24 @@ class OffPeakTopUp:
                 await self._wait(
                     lambda: self._confirmed(controls.charge_limit, previous, cap_after)
                 )
+            elif watts is None or not 0 <= watts <= MAX_TOP_UP_POWER_W:
+                raise HomeAssistantError("Charge limit readback is missing or invalid")
             elif watts != previous:
-                raise HomeAssistantError("Charge limit was changed outside HEMS")
+                _LOGGER.warning("Preserving charge limit changed outside HEMS for %s: %s W",
+                                key, watts)
+                await self._notification(key, "A charge-power limit was changed outside HEMS "
+                                         f"on {self._telemetry.names.get(key, key)}. "
+                                         f"The newer {watts:g} W setting was preserved.", conflict=True)
             self.temporary_charge_limit = None
         self._owned = None
         self._session_charge_w = None
+        self.native_target_soc = None
+        self._blocked = False
+        self._retry_after = None
+        self._release_failures = 0
+        if self._recovery_alerted:
+            await self._notification(key, None)
+            self._recovery_alerted = False
         self.status = "Waiting for the next top-up" if self.enabled else "Off"
         self._resume_after = dt_util.utcnow() + _STOP_BUFFER
 
@@ -472,25 +541,41 @@ class OffPeakTopUp:
                 return
             if self._value(controls.mode, dt_util.utcnow()) not in {"standby", "charge"}:
                 raise HomeAssistantError("Unsupported force mode before charging")
+            native = top_up_soc_range(self._hass, controls, dt_util.utcnow())
+            goal = native.below(min(goal, self.target_soc)) if native is not None else None
+            if goal is None or goal <= unit.soc:
+                raise HomeAssistantError("A supported native Charge to SOC target is required")
             limit = await self._prepare_charge_limit(key, controls)
             if not self._may_continue():
                 return
             requested = True  # A timed-out service could still have taken effect.
-            after = await self._write(key, controls, controls.control, "turn_on")
-            await self._wait(lambda: self._confirmed(controls.control, "on", after), key, limit)
+            control_after = await self._write(key, controls, controls.control, "turn_on")
+            # Clear any retained force command immediately, before waiting for a poll.
+            after = await self._write(
+                key, controls, controls.mode, "select_option", option="standby"
+            )
+            await self._wait(
+                lambda: self._confirmed(controls.control, "on", control_after)
+                and self._confirmed(controls.mode, "standby", after)
+                and self._power_confirmed(key, after, charging=False), key, limit
+            )
             power_after = await self._write(
                 key, controls, controls.power, "set_value", value=self.charge_w
             )
             await self._wait(
                 lambda: self._confirmed(controls.power, self.charge_w, power_after), key, limit
             )
-            after = await self._write(
-                key, controls, controls.mode, "select_option", option="charge"
-            )
+            # 42011 activates the battery's bounded SOC mode. A later 42010=charge
+            # would select ordinary forced charging instead, defeating delegation.
+            self.native_target_soc = goal
+            after = await self._write(key, controls, controls.soc_target, "set_value",
+                                      value=goal, goal_soc=goal)
             await self._wait(
                 lambda: (
-                    self._confirmed(controls.mode, "charge", after)
-                    and self._power_confirmed(key, after, charging=True)
+                    self._confirmed(controls.soc_target, goal, after)
+                    and (self._power_confirmed(key, after, charging=True)
+                         or self._frame.battery(key).soc >= goal
+                         and self._power_confirmed(key, after, charging=False))
                 ),
                 key,
                 limit,
@@ -500,10 +585,19 @@ class OffPeakTopUp:
             while not self._closed:
                 now = dt_util.utcnow()
                 unit = self._frame.battery(key)
+                # The battery may already have stopped/reset its command at the goal.
+                if unit is not None and unit.soc is not None and unit.soc >= goal:
+                    # Let the native command finish; only the watchdog needs to stop
+                    # a battery that fails to settle at its programmed target.
+                    await self._wait(lambda: self._power_confirmed(key, after, charging=False),
+                                     key, limit, at_target=True)
+                    break
                 control = self._value(controls.control, now)
                 mode = self._value(controls.mode, now)
-                if control == "off" or mode is not None and mode != "charge":
+                if control == "off" or mode is not None and mode != "standby":
                     raise HomeAssistantError("RS485 override changed during charging")
+                if not self._confirmed(controls.soc_target, goal, after):
+                    raise HomeAssistantError("Native Charge to SOC target changed or went stale")
                 power = self._value(controls.power, now)
                 if power is not None and not self._confirmed(
                     controls.power, self.charge_w, power_after
@@ -525,7 +619,8 @@ class OffPeakTopUp:
                 await self._reports.wait()
         except _PauseTopUp:
             pass
-        except HomeAssistantError, TimeoutError:
+        except (HomeAssistantError, TimeoutError) as err:
+            _LOGGER.warning("Top-up command unconfirmed for %s: %s", key, str(err) or type(err).__name__)
             fault = True
         finally:
             try:
@@ -534,13 +629,14 @@ class OffPeakTopUp:
                 elif not requested:
                     self._owned = None
                     self._session_charge_w = None
-            except HomeAssistantError, TimeoutError, _PauseTopUp:
-                self._blocked = True
-                self.status = "Could not confirm charging stopped; check RS485"
+                    self.native_target_soc = None
+            except (HomeAssistantError, TimeoutError, _PauseTopUp) as err:
+                await self._retry_release(key, err)
             finally:
                 if fault and not self._blocked:
                     self._blocked = True
-                    self.status = "Top-up paused: charge limit or command could not be verified"
+                    self._retry_after = dt_util.utcnow() + _STOP_BUFFER
+                    self.status = "Top-up paused: charge limit or command unconfirmed; retrying"
                 self._resume_after = dt_util.utcnow() + _STOP_BUFFER
                 self._task = None
                 self._changed()

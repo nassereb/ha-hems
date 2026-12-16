@@ -28,6 +28,7 @@ from ..telemetry.marstek import (
     NativeSettingChange,
     TopUpControls,
     fresh_state,
+    top_up_soc_range,
 )
 from .permissions import SOLAR_LIMIT_W, Control, Permission
 from ..const import DEFAULT_TOP_UP_POWER_W, TOP_UP_POWER
@@ -132,6 +133,7 @@ class MarstekServiceAdapter:
         charge_w: int = DEFAULT_TOP_UP_POWER_W,
         restore_from: int | None = None,
         handover_context: Context | None = None,
+        goal_soc: int | None = None,
         **data: Any,
     ) -> None:
         """Only the validated top-up charge override may use these force controls."""
@@ -143,12 +145,36 @@ class MarstekServiceAdapter:
             (controls.control, "turn_on", {}),
             (controls.control, "turn_off", {}),
             (controls.power, "set_value", {"value": charge_w}),
-            (controls.mode, "select_option", {"option": "charge"}),
             (controls.mode, "select_option", {"option": "standby"}),
         )
         current = self._telemetry.top_up_controls().get(key)
-        if current != controls:
+        if (
+            current is None
+            or (current.control, current.power, current.mode, current.charge_limit)
+            != (controls.control, controls.power, controls.mode, controls.charge_limit)
+            or entity == controls.soc_target and current.soc_target != controls.soc_target
+        ):
             raise HomeAssistantError("Unsupported or changed Marstek top-up binding")
+        allowed_soc = False
+        if entity == controls.soc_target and service == "set_value":
+            now = dt_util.utcnow()
+            native = top_up_soc_range(self._hass, controls, now)
+            rs485 = fresh_state(self._hass, controls.control, now, TOP_UP_MAX_AGE)
+            force = fresh_state(self._hass, controls.mode, now, TOP_UP_MAX_AGE)
+            unit = next((b for b in self._telemetry.batteries(now) if b.key == key), None)
+            allowed_soc = (
+                type(goal_soc) is int and 10 <= goal_soc <= 100
+                and data == {"value": goal_soc}
+                and type(data.get("value")) is int
+                and native is not None and native.accepts(goal_soc)
+                and rs485 is not None and rs485.state == "on"
+                and force is not None and force.state == "standby"
+                and unit is not None and unit.mode is WorkMode.SELF
+                and unit.soc is not None and unit.soc < goal_soc
+                and unit.ac is not None and unit.ac.is_fresh(now, TOP_UP_MAX_AGE)
+                and abs(unit.ac.value) <= IDLE_W and unit.max_discharge_w == 0
+                and unit.max_charge_w is not None and 0 < unit.max_charge_w <= charge_w
+            )
         allowed_handover = False
         if handover_context is not None:
             now = dt_util.utcnow()
@@ -195,7 +221,7 @@ class MarstekServiceAdapter:
         permitted = (
             allowed_handover
             if handover_context is not None
-            else (entity, service, data) in allowed or allowed_limit
+            else (entity, service, data) in allowed or allowed_limit or allowed_soc
         )
         if not permitted:
             raise HomeAssistantError("Unsupported or changed Marstek top-up binding")

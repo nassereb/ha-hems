@@ -13,6 +13,12 @@ The **Battery strategy** sensor is enabled by default. Its unique ID ends in
 Delete obsolete entities manually from Home Assistant's entity registry and update
 dashboards or automations that referenced them.
 
+Version **0.7.21** delegates off-peak charging steps to Marstek's native **Charge
+to SOC** command, supervises native completion, and retries interrupted releases
+using standby -> Manual -> Self Consumption. Enable **Charge to SOC** on each
+battery in the Marstek integration. Missing or unconfirmed targets pause charging;
+HEMS does not fall back to unbounded forced charging.
+
 Release **0.7.20** replaces Winter energy preservation and the ordinary discharge
 threshold with a fixed **Peak protection reserve**, defaulting to **20%**.
 Batteries support small household loads above that reserve; quarter-hour peak
@@ -260,7 +266,7 @@ Enabling native controls requires a direct Home Assistant administrator action.
 across Home Assistant restarts and integration reloads.** Both start off on first
 installation. Previously enabled controls wait for fresh readings and their
 normal checks before resuming; the switches remain on while waiting. Top-up also
-waits for RS485 overrides to clear, then follows the configured off-peak window,
+releases existing RS485 overrides and verifies normal operation before following the configured off-peak window,
 power, and charge target. An interrupted native command still requires inspection
 and acknowledgement before automatic management can resume.
 
@@ -311,20 +317,24 @@ that used the old attribute. Top-up settings and battery approvals are retained.
 ### Optional off-peak top-up
 
 Top-up is a separate charging controller with its own switch and checks.
+HEMS sets policy and supervises; Marstek performs the charging and stopping.
+Ordinary household supply continues to use native Self Consumption with HEMS's
+approved discharge limits, rather than a replacement power-control loop.
 Its current rules are:
 
 - Weekdays: **22:00-07:00**; weekends: all day, using Home Assistant's local time.
 - Configurable **100-2500 W** (default **800 W**), one battery at a time, starting
   with the lowest charge percentage. A stricter native charge limit still applies.
 - Up to **5 percentage points** per step, toward the configurable **10-100%**
-  target (default **40%**).
+  target (default **40%**). Each step is armed as a native **Charge to SOC**
+  command, rounded down to that battery's supported whole-percent range.
 - Requires the expected controls on all three batteries, an idle eligible fleet,
   reliable readings, and enough quarter-hour import headroom.
 
 ```mermaid
 flowchart LR
-    Check["Off-peak time<br/>and room to charge?"] -->|Yes| Charge["Charge the lowest battery<br/>one small step"]
-    Charge --> Reassess["Stop the step and reassess"]
+    Check["Off-peak time<br/>and room to charge?"] -->|Yes| Charge["Set the lowest battery's<br/>native SOC target and power"]
+    Charge --> Reassess["Verify native stop<br/>release and reassess"]
     Reassess --> Check
     Check -->|No| Wait["Wait"]
     Wait --> Check
@@ -332,9 +342,68 @@ flowchart LR
 
 Charging also requires the switch to be enabled, batteries to be ready, and a
 battery below the target charge. HEMS watches conditions throughout each step.
-Turning top-up off stops the active step and releases control. A fault can block
-further top-up until it is inspected. The **Off-peak battery top-up** switch attributes give
+Turning top-up off stops the active step and releases control. If a stop cannot
+be confirmed, HEMS retains ownership and retries after **30, 60, 120, then 300 seconds**,
+continuing at five-minute intervals. Release retries continue when top-up is off
+and outside off-peak hours. No other battery starts charging until fresh physical
+reports confirm RS485 is off, Self Consumption (`anti_feed`) is restored, and
+forced charging has stopped. Three failed release attempts create a Home Assistant
+notification, cleared after recovery; failures are also logged. Command faults
+that release successfully pause for 30 seconds before reassessing charging.
+The **Off-peak battery top-up** switch attributes give
 the detailed status when the strategy sensor reports `waiting`.
+
+Temporary charge-power limits are restored only while their current readback
+still matches the value HEMS set. A newer manual setting is preserved and reported
+in a notification and the log. Unreadable limits keep recovery pending. On restart,
+HEMS can release an existing override when saved top-up is enabled, but does not
+guess the previous temporary power limit. The release sequence retains the
+standby -> Manual -> Self Consumption reset, followed by RS485-off and fresh
+readback checks. If an external command interrupts it, HEMS retries recovery.
+
+Marstek exposes two different SOC controls:
+
+- `charging_cutoff_capacity` (44000) is the general charge cutoff, normally
+  80-100% where supported. It cannot provide a 40% or 50% overnight limit.
+- `charge_to_soc` (42011) is a separate RS485 charge/discharge-to-target command,
+  exposed by Marstek Venus Modbus. The protocol says it stops at the requested
+  SOC and switches out of the ordinary forced-charge/discharge mode. It is not
+  a passive cutoff that can safely be assumed to remain active after writing
+  `force_mode=charge` (42010).
+
+See the [integration's register definitions](https://github.com/ViperRNMC/marstek_venus_modbus/blob/main/custom_components/marstek_modbus/venus/components.py)
+and the [vendor protocol, page 3](https://duravolt.nl/wp-content/uploads/Duravolt-Plug-in-Battery-Modbus.pdf#page=3).
+A [Venus E v3 firmware report](https://github.com/sphings79/marstek-modbus-suite/issues/10)
+also describes `force_mode` reading standby after a target write while power
+continues flowing. A standby register alone therefore does not prove a stop.
+
+For Venus E v2 and v3, enable **Charge to SOC** in the Marstek integration on
+each battery, alongside **RS485 control mode**, **Set charge power** and
+**Force mode**. The existing native maximum charge/discharge controls must also
+be available. Missing or stale target controls pause new charging, while stop
+and recovery remain available. No unbounded forced-charge fallback is used.
+
+At the start of each step, HEMS sets and verifies the native power ceiling,
+enables RS485, verifies standby, sets charge power, then sends `charge_to_soc`
+as the final start command. It does not send `force_mode=charge` afterward or
+continually rewrite the target. A fresh target readback and measured charging
+are required. The battery stops at the programmed step target; HEMS checks
+that power has settled before handing back control. A watchdog stops/releases
+the battery if native completion is unconfirmed within the readback timeout
+(35 seconds), or earlier if charging conditions become unsafe.
+
+The target command is not restored to an old value after release: writing a
+previous 100% target would be another charging command, not a harmless rollback.
+Changing a target or other managed control externally triggers release and
+reassessment. If a target is below the battery's advertised minimum (often
+12% or 13%), HEMS reports the unsupported range instead of silently raising it.
+Lowering the household target below an armed step immediately releases that
+step, even if SOC has not yet reached the new target.
+
+The switch's `native_target_charge_pct` attribute shows the active native step.
+Actual target-stop behavior still depends on the installed firmware. Local
+simulations verify controller behavior and command ordering, not physical E v2/v3
+firmware. HEMS retains active supervision and release retries for that reason.
 
 The time window is currently defined in code. The meter's tariff
 register does not prove that these hours match your electricity contract.

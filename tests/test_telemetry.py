@@ -161,6 +161,23 @@ class TelemetryTests(unittest.TestCase):
         }
         self.assertEqual(self.telemetry.entity_ids, expected)
 
+    def test_top_up_binds_charge_to_soc_separately_from_general_charge_cutoff(self):
+        charging = {
+            **ROLES, 'rs485_control_mode': 'switch.renamed_rs485',
+            'force_mode': 'select.renamed_force', 'set_charge_power': 'number.renamed_power',
+            'charge_to_soc': 'number.renamed_target',
+            'charging_cutoff_capacity': 'number.renamed_general_cutoff',
+        }
+        with patch('hems.telemetry.marstek.roles', return_value=charging):
+            telemetry = HemsTelemetry(self.hass, BINDINGS, OPTIONS).marstek
+            controls = telemetry.top_up_controls()['battery']
+            self.assertEqual(controls.soc_target, 'number.renamed_target')
+            self.assertIn('number.renamed_target', telemetry.entity_ids)
+        charging.pop('charge_to_soc')
+        with patch('hems.telemetry.marstek.roles', return_value=charging):
+            controls = self.telemetry.marstek.top_up_controls()['battery']
+            self.assertIsNone(controls.soc_target)  # Stop controls remain usable.
+
     def coordinator(self):
         entry = SimpleNamespace(data=BINDINGS, options=OPTIONS, entry_id='test')
         coordinator = HemsCoordinator(self.hass, entry)

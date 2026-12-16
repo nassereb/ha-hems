@@ -35,6 +35,7 @@ _ROLES = {
     "max_discharge_power": "number",
     "charging_cutoff_capacity": "number",
     "discharging_cutoff_capacity": "number",
+    "charge_to_soc": "number",
     **_TOP_UP_ROLES,
 }
 _REQUIRED = {"battery_soc", "ac_power", "user_work_mode", "max_charge_power", "max_discharge_power"}
@@ -65,6 +66,7 @@ class TopUpControls:
     power: str
     mode: str
     charge_limit: str
+    soc_target: str | None = None
 
 
 def _setting_value(state: State | None, setting: str) -> str | float | None:
@@ -157,6 +159,11 @@ def _range(state: State | None, unit: str) -> NativeRange | None:
     return NativeRange(low, high, step) if 0 <= low <= high and step > 0 else None
 
 
+def top_up_soc_range(hass: HomeAssistant, controls: TopUpControls, now: datetime) -> NativeRange | None:
+    """The enabled target command's advertised range, from a fresh physical report."""
+    return _range(fresh_state(hass, controls.soc_target, now, TOP_UP_MAX_AGE), "%")
+
+
 class MarstekTelemetry:
     """Normalize Home Assistant readbacks. No inferred commissioning flags."""
 
@@ -190,6 +197,7 @@ class MarstekTelemetry:
                 mapping["set_charge_power"],
                 mapping["force_mode"],
                 mapping["max_charge_power"],
+                mapping.get("charge_to_soc"),
             )
             for device in self._roles
             if _TOP_UP_ROLES.keys() | {"max_charge_power"}

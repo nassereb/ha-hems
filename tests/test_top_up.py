@@ -14,6 +14,8 @@ from hems.const import DEFAULT_TOP_UP_POWER_W, TOP_UP_POWER, TOP_UP_TARGET
 from hems.models.readings import Reading
 from hems.settings import number_value, update_number
 from hems.planning.capacity import Risk
+from hems.models.battery import NativeRange, WorkMode
+from hems.planning.capacity import quarter_at
 
 with home_assistant_boundaries():
     from homeassistant.exceptions import HomeAssistantError
@@ -22,7 +24,8 @@ with home_assistant_boundaries():
     from hems.telemetry.marstek import TopUpControls
 
 
-CONTROLS = TopUpControls('switch.force', 'number.force_power', 'select.force_mode', 'number.charge_limit')
+CONTROLS = TopUpControls('switch.force', 'number.force_power', 'select.force_mode',
+                         'number.charge_limit', 'number.charge_to_soc')
 
 
 def frame(grid=1900, ac=0, cap=1200):
@@ -38,8 +41,12 @@ class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
         self.clock.start()
         self.addCleanup(self.clock.stop)
         self.hass = SimpleNamespace(services=SimpleNamespace(async_call=AsyncMock()))
+        self.hass.states = SimpleNamespace(get=lambda entity: SimpleNamespace(
+            state='100', last_reported=NOW, attributes={'min': 12, 'max': 100, 'step': 1})
+            if entity == CONTROLS.soc_target else None)
         self.telemetry = SimpleNamespace(names={'0': 'Battery'},
-                                         top_up_controls=lambda: {'0': CONTROLS})
+                                         top_up_controls=lambda: {'0': CONTROLS},
+                                         control_entity=lambda key, setting: 'select.work_mode')
         self.adapter = MarstekServiceAdapter(self.hass, self.telemetry)
         self.top_up = OffPeakTopUp(self.hass, self.telemetry, self.adapter, NOW.tzinfo,
                                    Mock(), charge_w=500)
@@ -107,7 +114,7 @@ class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
         self.top_up._confirmed = Mock(return_value=True)
         self.top_up._power_confirmed = Mock(return_value=True)
         self.top_up._charge_ceiling_is_set = Mock(return_value=True)
-        values = {CONTROLS.control: 'on', CONTROLS.mode: 'charge', CONTROLS.power: '500'}
+        values = {CONTROLS.control: 'on', CONTROLS.mode: 'standby', CONTROLS.power: '500'}
         self.top_up._value = Mock(side_effect=lambda entity, now: values[entity])
         self.top_up._release = AsyncMock()
         task = asyncio.create_task(self.top_up._run('0', 25))
@@ -242,7 +249,7 @@ class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
         self.top_up._confirmed = Mock(side_effect=lambda entity, expected, after: True)
         self.top_up._power_confirmed = Mock(return_value=True)
         self.top_up._charge_ceiling_is_set = Mock(return_value=True)
-        values = {CONTROLS.control: 'on', CONTROLS.mode: 'charge', CONTROLS.power: '500'}
+        values = {CONTROLS.control: 'on', CONTROLS.mode: 'standby', CONTROLS.power: '500'}
         self.top_up._value = Mock(side_effect=lambda entity, now: values[entity])
         self.top_up._release = AsyncMock()
         async def write(*args, **kwargs):
@@ -261,6 +268,445 @@ class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
         self.top_up.configure(600)
         await self.top_up._write('0', CONTROLS, CONTROLS.power, 'set_value', value=500)
         self.assertEqual(self.hass.services.async_call.call_args.args[2]['value'], 500)
+
+
+class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    """Exercise the real controller, adapter and confirmations against device reports."""
+
+    async def asyncSetUp(self):
+        self.now = NOW.replace(hour=22)
+        self.clock = patch('hems.control.top_up.dt_util.utcnow', side_effect=lambda: self.now)
+        self.clock.start()
+        self.addCleanup(self.clock.stop)
+        adapter_clock = patch('hems.control.executor.dt_util.utcnow', side_effect=lambda: self.now)
+        adapter_clock.start()
+        self.addCleanup(adapter_clock.stop)
+        timeout = patch('hems.control.top_up._READ_TIMEOUT', 0.1)
+        timeout.start()
+        self.addCleanup(timeout.stop)
+        self.bindings = {str(i): TopUpControls(f'switch.force_{i}', f'number.power_{i}',
+                         f'select.force_{i}', f'number.limit_{i}', f'number.soc_{i}') for i in range(3)}
+        self.states = {}
+        self.units = {str(i): replace(UNIT, key=str(i), soc=20, max_charge_w=1200,
+                      capabilities=replace(UNIT.capabilities, charge_w=NativeRange(0, 2500, 1)))
+                      for i in range(3)}
+        for key, controls in self.bindings.items():
+            for entity, value in ((controls.control, 'off'), (controls.power, '500'),
+                                  (controls.mode, 'standby'), (controls.charge_limit, '1200'),
+                                  (controls.soc_target, '100'),
+                                  (f'select.work_{key}', WorkMode.SELF.value)):
+                self.states[entity] = SimpleNamespace(state=value, attributes={}, last_reported=self.now)
+            self.states[controls.soc_target].attributes = {'min': 12 if key == '0' else 13,
+                                                         'max': 100, 'step': 1,
+                                                         'unit_of_measurement': '%'}
+        self.writes = []
+        self.interrupt_standby = False
+        self.failed_stops = 0
+        self.stale_mode = False
+        self.charging_after_off = False
+        self.mode_clears_control = False
+        self.native_goals = {}
+        self.ignore_target_write = False
+        self.hass = SimpleNamespace(
+            states=SimpleNamespace(get=self.states.get),
+            services=SimpleNamespace(has_service=lambda *args: True,
+                                     async_call=AsyncMock(side_effect=self.service)),
+            async_create_background_task=lambda coro, name: asyncio.create_task(coro))
+        self.telemetry = SimpleNamespace(
+            names={'0': 'Office', '1': 'Ground Floor', '2': 'Attic'},
+            top_up_controls=lambda: self.bindings,
+            control_entity=lambda key, setting: f'select.work_{key}',
+            batteries=lambda now: tuple(self.units.values()))
+        self.top_up = OffPeakTopUp(self.hass, self.telemetry,
+                                   MarstekServiceAdapter(self.hass, self.telemetry),
+                                   self.now.tzinfo, Mock(), charge_w=500, target_soc=50)
+        self.top_up.enable()
+        self.report()
+
+    async def asyncTearDown(self):
+        task = self.top_up._task
+        self.top_up.close()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+
+    def report(self, seconds=0):
+        self.now += timedelta(seconds=seconds)
+        # Native target mode stops in the device even if HEMS never sends a stop.
+        for key, goal in tuple(self.native_goals.items()):
+            if self.units[key].soc >= goal:
+                self.units[key] = replace(self.units[key], ac=Reading(0, self.now))
+                self.states[self.bindings[key].soc_target].state = '13'
+                del self.native_goals[key]
+        for entity, state in self.states.items():
+            if not (self.stale_mode and entity.startswith('select.work_')):
+                state.last_reported = self.now
+        for key, unit in self.units.items():
+            self.units[key] = replace(unit, ac=Reading(unit.ac.value, self.now))
+        capacity = assessment(Risk.WITHIN_TARGET)
+        capacity = replace(capacity, quarter=quarter_at(self.now), remaining_allowed_average_w=2500,
+                           evidence=replace(capacity.evidence, as_of=self.now))
+        self.current = TopUpFrame(self.now, tuple(self.units.values()), Reading(200, self.now),
+                                  capacity, False)
+        self.top_up.observe(self.current)
+
+    async def service(self, domain, service, data, **kwargs):
+        self.writes.append((domain, service, dict(data)))
+        if domain == 'persistent_notification':
+            return
+        entity = data['entity_id']
+        key = entity.rsplit('_', 1)[1]
+        controls = self.bindings[key]
+        unit = self.units[key]
+        value = data.get('value', data.get('option'))
+        if service == 'turn_on':
+            value = 'on'
+            if self.states[controls.mode].state == 'charge':
+                unit = replace(unit, ac=Reading(-500, self.now))
+        elif service == 'turn_off':
+            value = 'on' if self.failed_stops else 'off'
+            if self.failed_stops:
+                self.failed_stops -= 1
+            elif not self.charging_after_off:
+                unit = replace(unit, ac=Reading(0, self.now))
+                self.native_goals.pop(key, None)
+        elif entity == controls.mode:
+            if value == 'standby' and self.interrupt_standby:
+                # The manual command supersedes HEMS's standby before the device reports it.
+                self.interrupt_standby = False
+                value = 'charge'
+            unit = replace(unit, ac=Reading(-500 if value == 'charge' else 0, self.now))
+            self.native_goals.pop(key, None)
+        elif entity == controls.soc_target:
+            if self.ignore_target_write:
+                value = self.states[entity].state
+            else:
+                self.native_goals[key] = value
+                self.states[controls.mode].state = 'standby'
+                unit = replace(unit, ac=Reading(-500, self.now))
+        elif entity == controls.charge_limit:
+            unit = replace(unit, max_charge_w=value)
+        elif entity == f'select.work_{key}':
+            unit = replace(unit, mode=WorkMode(value))
+            if self.mode_clears_control:
+                self.states[controls.control].state = 'off'
+        self.states[entity].state = str(value)
+        self.units[key] = unit
+        # A later physical report, beyond the driver's optimistic service echo.
+        asyncio.get_running_loop().call_soon(self.report, 8)
+
+    async def charging(self):
+        for _ in range(80):
+            await asyncio.sleep(0)
+            if self.top_up.status == 'Charging':
+                return self.top_up._owned
+        self.fail(f'No charging step: {self.top_up.status}')
+
+    async def finish_step(self, soc):
+        key = self.top_up._owned
+        task = self.top_up._task
+        self.units[key] = replace(self.units[key], soc=soc)
+        self.report()
+        await asyncio.wait_for(task, 1)
+
+    async def test_manual_charge_and_failed_stop_recover_then_all_three_reach_target(self):
+        self.assertEqual(await self.charging(), '0')
+        self.interrupt_standby = True
+        self.failed_stops = 1
+        await self.finish_step(25)
+        self.assertTrue(self.top_up.engaged)
+        self.assertTrue(self.top_up._blocked)
+        self.assertEqual(self.top_up._owned, '0')
+        self.assertEqual(self.states[self.bindings['0'].control].state, 'on')
+        self.assertEqual(self.states[self.bindings['0'].mode].state, 'charge')
+        self.report(29)
+        self.assertIsNone(self.top_up._task)  # No handoff while Office is uncertain.
+        self.report(1)
+        await asyncio.wait_for(self.top_up._task, 1)
+        self.assertFalse(self.top_up.engaged)
+        self.assertFalse(self.top_up._blocked)
+        self.assertEqual(self.units['0'].mode, WorkMode.SELF)
+        self.assertEqual(self.states[self.bindings['0'].control].state, 'off')
+        self.assertEqual(self.units['0'].max_charge_w, 1200)
+        self.report(30)
+        self.assertEqual(await self.charging(), '1')  # Lowest battery after recovery.
+        for _ in range(17):
+            key = await self.charging()
+            await self.finish_step(min(50, self.units[key].soc + 5))
+            self.report(30)
+        self.assertEqual([unit.soc for unit in self.units.values()], [50, 50, 50])
+        self.assertEqual(self.top_up.status, 'All batteries at or above 50%')
+        self.assertTrue(all(state.state == 'off' for entity, state in self.states.items()
+                            if entity.startswith('switch.')))
+        self.assertTrue(all(unit.max_charge_w == 1200 for unit in self.units.values()))
+
+    async def test_disabled_top_up_still_retries_release_and_restores_its_limit(self):
+        await self.charging()
+        self.failed_stops = 1
+        task = self.top_up._task
+        self.top_up.disable()
+        await asyncio.wait_for(task, 1)
+        self.assertTrue(self.top_up.engaged)
+        self.assertEqual(self.top_up.temporary_charge_limit, ('0', 1200, 500))
+        # A successful manual RS485-off does not discard the pending cap restoration.
+        self.states[self.bindings['0'].control].state = 'off'
+        self.report(30)
+        await asyncio.wait_for(self.top_up._task, 1)
+        self.assertFalse(self.top_up.engaged)
+        self.assertEqual(self.top_up.status, 'Off')
+        self.assertEqual(self.units['0'].max_charge_w, 1200)
+        self.report(3600)
+        self.assertIsNone(self.top_up._task)
+
+    async def test_repeated_failures_back_off_alert_once_and_dismiss_after_recovery(self):
+        await self.charging()
+        self.failed_stops = 5
+        await self.finish_step(25)
+        for delay in (30, 60, 120, 300, 300):
+            self.assertEqual(self.top_up._retry_after - self.now, timedelta(seconds=delay))
+            self.report(delay - 1)
+            self.assertIsNone(self.top_up._task)
+            self.report(1)
+            await asyncio.wait_for(self.top_up._task, 1)
+        alerts = [data for domain, service, data in self.writes
+                  if domain == 'persistent_notification' and service == 'create']
+        self.assertEqual(len(alerts), 1)
+        self.assertIn('Office', alerts[0]['message'])
+        self.assertTrue(any(domain == 'persistent_notification' and service == 'dismiss'
+                            for domain, service, _ in self.writes))
+        self.assertFalse(self.top_up.engaged)
+
+    async def test_newer_manual_charge_limit_is_preserved_and_reported(self):
+        await self.charging()
+        self.states[self.bindings['0'].charge_limit].state = '650'
+        self.units['0'] = replace(self.units['0'], max_charge_w=650)
+        await self.finish_step(25)
+        self.assertEqual(self.units['0'].max_charge_w, 650)
+        self.assertIsNone(self.top_up.temporary_charge_limit)
+        self.assertFalse(self.top_up.engaged)
+        self.assertTrue(any(domain == 'persistent_notification' and 'preserved' in data.get('message', '')
+                            for domain, _, data in self.writes))
+        self.report(30)
+        self.assertEqual(await self.charging(), '1')
+
+    async def test_stale_normal_mode_readback_cannot_authorize_handoff(self):
+        await self.charging()
+        self.stale_mode = True
+        await self.finish_step(25)
+        self.assertEqual(self.states[self.bindings['0'].control].state, 'off')
+        self.assertTrue(self.top_up.engaged)
+        self.assertTrue(self.top_up._blocked)
+        self.assertEqual(self.top_up._owned, '0')
+
+    async def test_release_recovers_an_interrupted_manual_handover(self):
+        await self.charging()
+        self.units['0'] = replace(self.units['0'], mode=WorkMode.MANUAL, ac=Reading(0, self.now))
+        self.states['select.work_0'].state = WorkMode.MANUAL.value
+        self.states[self.bindings['0'].mode].state = 'standby'
+        self.states[self.bindings['0'].control].state = 'off'
+        await self.finish_step(25)
+        self.assertEqual(self.units['0'].mode, WorkMode.SELF)
+        self.assertFalse(self.top_up.engaged)
+        self.assertIsNone(self.top_up.temporary_manual_battery)
+
+    async def test_release_keeps_manual_self_consumption_reset_when_mode_write_clears_rs485(self):
+        await self.charging()
+        self.mode_clears_control = True
+        self.writes.clear()
+        await self.finish_step(25)
+        commands = [(data['entity_id'], data.get('option', service))
+                    for domain, service, data in self.writes if domain in {'select', 'switch'}]
+        self.assertEqual(commands, [
+            (self.bindings['0'].mode, 'standby'),
+            ('select.work_0', WorkMode.MANUAL.value),
+            ('select.work_0', WorkMode.SELF.value),
+            (self.bindings['0'].control, 'turn_off'),
+        ])
+        self.assertEqual(self.units['0'].mode, WorkMode.SELF)
+        self.assertEqual(self.states[self.bindings['0'].control].state, 'off')
+        self.assertFalse(self.top_up.engaged)
+
+    async def test_enable_toggle_does_not_bypass_pending_release_backoff(self):
+        await self.charging()
+        self.failed_stops = 1
+        await self.finish_step(25)
+        retry_after = self.top_up._retry_after
+        self.top_up.disable()
+        self.top_up.enable()
+        self.report()
+        self.assertEqual(self.top_up._retry_after, retry_after)
+        self.assertIsNone(self.top_up._task)
+        self.assertTrue(self.top_up.engaged)
+
+    async def test_alert_delivery_failure_does_not_interrupt_recovery(self):
+        await self.charging()
+        self.failed_stops = 3
+        original = self.service
+        async def service(domain, *args, **kwargs):
+            if domain == 'persistent_notification':
+                raise HomeAssistantError('Notification service unavailable')
+            await original(domain, *args, **kwargs)
+        self.hass.services.async_call.side_effect = service
+        await self.finish_step(25)
+        for delay in (30, 60, 120):
+            self.report(delay)
+            await asyncio.wait_for(self.top_up._task, 1)
+        self.assertFalse(self.top_up.engaged)
+        self.assertEqual(self.units['0'].max_charge_w, 1200)
+
+    async def test_charging_power_despite_rs485_off_cannot_authorize_handoff(self):
+        await self.charging()
+        self.interrupt_standby = True
+        self.charging_after_off = True
+        await self.finish_step(25)
+        self.assertEqual(self.states[self.bindings['0'].control].state, 'off')
+        self.assertTrue(self.top_up.engaged)
+        self.assertTrue(self.top_up._blocked)
+
+    async def test_saved_enable_recovers_existing_override_outside_off_peak_hours(self):
+        self.top_up.close()
+        task = self.top_up._task
+        await asyncio.gather(task, return_exceptions=True)
+        self.now = self.now.replace(hour=12)
+        self.states[self.bindings['0'].control].state = 'on'
+        self.states[self.bindings['0'].mode].state = 'charge'
+        self.units['0'] = replace(self.units['0'], ac=Reading(-500, self.now))
+        self.top_up = OffPeakTopUp(self.hass, self.telemetry,
+                                   MarstekServiceAdapter(self.hass, self.telemetry),
+                                   self.now.tzinfo, Mock())
+        self.top_up.enable(restoring=True)
+        self.report()
+        await asyncio.wait_for(self.top_up._task, 1)
+        self.assertEqual(self.states[self.bindings['0'].control].state, 'off')
+        self.report(30)
+        self.assertEqual(self.top_up.status, 'Waiting for off-peak hours')
+        self.assertIsNone(self.top_up._task)
+
+    async def test_native_target_is_the_last_start_command_and_is_not_rewritten_while_charging(self):
+        await self.charging()
+        self.assertEqual(self.top_up.native_target_soc, 25)
+        self.assertEqual(self.native_goals, {'0': 25})
+        self.assertEqual(self.writes[-1][2], {'entity_id': self.bindings['0'].soc_target, 'value': 25})
+        before = list(self.writes)
+        for _ in range(3):
+            self.report(5)
+            await asyncio.sleep(0)
+        self.assertEqual(self.writes, before)
+        self.assertFalse(any(data.get('option') == 'charge' for _, _, data in self.writes))
+        self.units['0'] = replace(self.units['0'], soc=25)
+        task = self.top_up._task
+        self.report()
+        # Native battery logic acts synchronously before HEMS gets an event-loop turn.
+        self.assertEqual(self.units['0'].ac.value, 0)
+        self.assertEqual(self.writes, before)
+        await asyncio.wait_for(task, 1)
+        self.assertIsNone(self.top_up.native_target_soc)
+
+    async def test_hems_waits_for_native_stop_before_handover(self):
+        await self.charging()
+        self.native_goals.clear()  # Model a battery whose physical stop is delayed.
+        before = list(self.writes)
+        self.units['0'] = replace(self.units['0'], soc=25)
+        self.report()
+        await asyncio.sleep(0)
+        self.assertEqual(self.writes, before)
+        self.assertEqual(self.top_up.status, 'Charging')
+        task = self.top_up._task
+        self.units['0'] = replace(self.units['0'], ac=Reading(0, self.now))
+        self.report(2)
+        await asyncio.wait_for(task, 1)
+        self.assertFalse(self.top_up.engaged)
+        self.assertFalse(self.top_up._blocked)
+
+    async def test_watchdog_stops_a_battery_that_does_not_stop_at_native_target(self):
+        await self.charging()
+        self.native_goals.clear()
+        await self.finish_step(25)
+        self.assertEqual(self.units['0'].ac.value, 0)
+        self.assertFalse(self.top_up.engaged)
+        self.assertTrue(self.top_up._blocked)
+        self.assertIn('retrying', self.top_up.status)
+
+    async def test_unconfirmed_target_never_falls_back_to_unbounded_force_charge(self):
+        await self.charging()
+        await self.finish_step(25)
+        self.ignore_target_write = True
+        self.writes.clear()
+        self.report(30)
+        await asyncio.wait_for(self.top_up._task, 1)
+        self.assertTrue(self.top_up._blocked)
+        self.assertFalse(self.top_up.engaged)
+        self.assertFalse(any(data.get('option') == 'charge' for _, _, data in self.writes))
+        self.assertEqual(self.states[self.bindings['1'].control].state, 'off')
+
+    async def test_missing_target_entity_blocks_start_but_does_not_block_recovery(self):
+        await self.charging()
+        await self.finish_step(25)
+        self.bindings['1'] = replace(self.bindings['1'], soc_target=None)
+        self.writes.clear()
+        self.report(30)
+        self.assertIn('enable it', self.top_up.status)
+        self.assertIsNone(self.top_up._task)
+        self.assertEqual(self.writes, [])
+        self.states[self.bindings['1'].control].state = 'on'
+        self.report()
+        await asyncio.wait_for(self.top_up._task, 1)
+        self.assertEqual(self.states[self.bindings['1'].control].state, 'off')
+
+    async def test_target_below_native_minimum_is_not_rounded_above_requested_step(self):
+        await self.charging()
+        await self.finish_step(25)
+        self.states[self.bindings['1'].soc_target].attributes['min'] = 30
+        self.writes.clear()
+        self.report(30)
+        self.assertIn('outside', self.top_up.status)
+        self.assertEqual(self.writes, [])
+
+    async def test_lowering_target_releases_a_higher_native_goal_even_when_soc_is_below_new_target(self):
+        await self.charging()
+        task = self.top_up._task
+        self.top_up.configure(500, target_soc=22)  # Current SOC 20, armed goal 25.
+        await asyncio.wait_for(task, 1)
+        self.assertFalse(self.top_up.engaged)
+        self.assertNotIn('0', self.native_goals)
+        self.assertEqual(self.units['0'].ac.value, 0)
+
+    async def test_manual_target_change_triggers_recovery_without_reasserting_old_goal(self):
+        await self.charging()
+        self.states[self.bindings['0'].soc_target].state = '100'
+        self.native_goals['0'] = 100
+        self.writes.clear()
+        task = self.top_up._task
+        self.report()
+        await asyncio.wait_for(task, 1)
+        self.assertFalse(self.top_up.engaged)
+        self.assertTrue(self.top_up._blocked)
+        self.assertFalse(any(data.get('entity_id') == self.bindings['0'].soc_target
+                             for _, _, data in self.writes))
+
+    async def test_adapter_refuses_native_commands_that_could_discharge_or_exceed_the_cap(self):
+        await self.charging()
+        controls = self.bindings['0']
+        for goal, watts in ((10, 500), (20, 500), (25, 300)):
+            with self.subTest(goal=goal, watts=watts), self.assertRaises(HomeAssistantError):
+                await self.top_up._adapter.write_top_up('0', controls, controls.soc_target,
+                    'set_value', charge_w=watts, goal_soc=goal, value=goal)
+        with self.assertRaises(HomeAssistantError):
+            await self.top_up._adapter.write_top_up('0', controls, controls.mode,
+                'select_option', charge_w=500, option='charge')
+
+    async def test_disabling_soc_entity_during_charging_still_allows_safe_release(self):
+        await self.charging()
+        controls = self.bindings['0']
+        self.bindings['0'] = replace(controls, soc_target=None)
+        self.states[controls.soc_target].state = 'unavailable'
+        task = self.top_up._task
+        self.report()
+        await asyncio.wait_for(task, 1)
+        self.assertFalse(self.top_up.engaged)
+        self.assertEqual(self.units['0'].ac.value, 0)
+        with self.assertRaises(HomeAssistantError):
+            await self.top_up._adapter.write_top_up('0', controls, controls.soc_target,
+                'set_value', charge_w=500, goal_soc=25, value=25)
 
 
 if __name__ == '__main__':

@@ -97,6 +97,7 @@ class OffPeakTopUpSwitch(CoordinatorEntity[HemsCoordinator], SwitchEntity):
             "target_charge_pct": top_up.target_soc,
             "configured_charge_power_w": top_up.configured_charge_w,
             "active_charge_power_w": top_up.charge_w if top_up.engaged else None,
+            "native_target_charge_pct": top_up.native_target_soc,
             "resets_on_restart": False,
         }
 
