@@ -9,18 +9,20 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from ha_boundaries import home_assistant_boundaries
-from test_pipelines import NOW, UNIT, assessment
+from test_pipelines import NOW, UNIT, PROOF, assessment
 from hems.const import DEFAULT_TOP_UP_POWER_W, TOP_UP_POWER, TOP_UP_TARGET
 from hems.models.readings import Reading
 from hems.settings import number_value, update_number
 from hems.planning.capacity import Risk
-from hems.models.battery import NativeRange, WorkMode
+from hems.models.battery import NativeRange, Setting, Strategy, WorkMode
+from hems.control.live import LiveControlPipeline
+from hems.control.permissions import Control
 from hems.planning.capacity import quarter_at
 
 with home_assistant_boundaries():
     from homeassistant.exceptions import HomeAssistantError
     from hems.control.top_up import OffPeakTopUp, TopUpFrame, next_battery
-    from hems.control.executor import MarstekServiceAdapter
+    from hems.control.executor import MarstekServiceAdapter, NativeExecutor
     from hems.telemetry.marstek import TopUpControls
 
 
@@ -307,7 +309,11 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.mode_clears_control = False
         self.native_goals = {}
         self.ignore_target_write = False
+        self.risk = Risk.WITHIN_TARGET
+        self.grid_w = 200
+        self.on_report = None
         self.hass = SimpleNamespace(
+            is_stopping=False,
             states=SimpleNamespace(get=self.states.get),
             services=SimpleNamespace(has_service=lambda *args: True,
                                      async_call=AsyncMock(side_effect=self.service)),
@@ -328,6 +334,8 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.top_up.close()
         if task is not None:
             await asyncio.gather(task, return_exceptions=True)
+        if hasattr(self, 'native'):
+            await self.native.async_close()
 
     def report(self, seconds=0):
         self.now += timedelta(seconds=seconds)
@@ -342,11 +350,13 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 state.last_reported = self.now
         for key, unit in self.units.items():
             self.units[key] = replace(unit, ac=Reading(unit.ac.value, self.now))
-        capacity = assessment(Risk.WITHIN_TARGET)
+        capacity = assessment(self.risk, predicted=self.grid_w)
         capacity = replace(capacity, quarter=quarter_at(self.now), remaining_allowed_average_w=2500,
                            evidence=replace(capacity.evidence, as_of=self.now))
-        self.current = TopUpFrame(self.now, tuple(self.units.values()), Reading(200, self.now),
+        self.current = TopUpFrame(self.now, tuple(self.units.values()), Reading(self.grid_w, self.now),
                                   capacity, False)
+        if self.on_report is not None:
+            self.on_report()
         self.top_up.observe(self.current)
 
     async def service(self, domain, service, data, **kwargs):
@@ -385,6 +395,8 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 unit = replace(unit, ac=Reading(-500, self.now))
         elif entity == controls.charge_limit:
             unit = replace(unit, max_charge_w=value)
+        elif entity == f'number.discharge_{key}':
+            unit = replace(unit, max_discharge_w=value, ac=Reading(value, self.now))
         elif entity == f'select.work_{key}':
             unit = replace(unit, mode=WorkMode(value))
             if self.mode_clears_control:
@@ -707,6 +719,87 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HomeAssistantError):
             await self.top_up._adapter.write_top_up('0', controls, controls.soc_target,
                 'set_value', charge_w=500, goal_soc=25, value=25)
+
+    async def capacity_resumes_after_failed_handoff(self, risk):
+        """Use the real planner, safety gate, executor, adapter and top-up controller."""
+        await self.charging()
+        permissions = {key: replace(PROOF, site_discharge_w=2400,
+                                    owner_parallel_cap=True) for key in self.units}
+        self.pipeline = LiveControlPipeline(local_tz=self.now.tzinfo, options=lambda: {},
+                                            permissions=permissions)
+        self.telemetry.control_entity = lambda key, setting: (
+            f'number.discharge_{key}' if setting == Setting.DISCHARGE_W else f'select.work_{key}')
+        self.telemetry.control_readback = lambda key, setting, now: Reading(
+            float(self.states[f'number.discharge_{key}'].state),
+            self.states[f'number.discharge_{key}'].last_reported)
+        for key in self.units:
+            self.states[f'number.discharge_{key}'] = SimpleNamespace(
+                state='0', attributes={}, last_reported=self.now)
+
+        def live_frame(now):
+            return self.pipeline.frame(now=now, capacity=self.current.capacity,
+                grid=self.current.grid, counter=Reading(1000, now), fleet=tuple(self.units.values()),
+                pv=None, executor=self.native)
+
+        self.native = NativeExecutor(self.hass, 'recovery-test', self.top_up._adapter,
+            live_frame, lambda frame: self.pipeline.candidate(frame, self.native,
+                top_up_engaged=self.top_up.engaged), Mock(), automatic_management=lambda: True)
+        for key, proof in permissions.items():
+            self.native.arm(key, Control.DISCHARGE, proof)
+            self.native.arm(key, Control.CAPACITY, proof)
+
+        def evaluate():
+            self.pipeline.observe(live_frame(self.now), self.native, self.top_up)
+            self.current = replace(self.current, native_busy=self.native.busy)
+
+        self.on_report = evaluate
+        self.risk = risk
+        self.grid_w = 3480
+        self.interrupt_standby = True
+        self.failed_stops = 1
+        charging = self.top_up._task
+        self.report()  # A peak preempts charging before the SOC goal is reached.
+        await asyncio.wait_for(charging, 1)
+        self.assertEqual(self.units['0'].soc, 20)
+        self.assertTrue(self.top_up.engaged)
+        self.assertTrue(self.pipeline.capacity_control_enabled(self.native))
+        self.assertIsNone(self.native._task)
+        self.assertEqual(self.pipeline.plan.strategy, Strategy.CAPACITY)
+        self.assertTrue(any(target.discharge_w > 0 for target in self.pipeline.plan.targets))
+        self.assertIsNone(self.pipeline.candidate(live_frame(self.now), self.native,
+                                                 top_up_engaged=self.top_up.engaged))
+        self.report(29)
+        self.assertIsNone(self.native._task)
+        self.assertTrue(all(unit.max_discharge_w == 0 for unit in self.units.values()))
+
+        self.report(1)
+        await asyncio.wait_for(self.top_up._task, 1)
+        self.assertFalse(self.top_up.engaged)
+        self.assertTrue(all(self.states[b.control].state == 'off' for b in self.bindings.values()))
+        self.assertTrue(all(unit.mode is WorkMode.SELF for unit in self.units.values()))
+        self.assertTrue(all(unit.ac.value == 0 for unit in self.units.values()))
+        self.assertEqual(self.units['0'].max_charge_w, 1200)
+        # Capacity dispatch uses the next fresh observation immediately; it does
+        # not inherit top-up's 30-second delay before another charging step.
+        self.assertLess(self.now, self.top_up._resume_after)
+        self.report()
+        self.assertIsNotNone(self.native._task)
+        requested = self.native._pending.proposal
+        self.assertEqual(requested.setting, Setting.DISCHARGE_W)
+        self.assertGreater(requested.value, 0)
+        await asyncio.wait_for(self.native._task, 2)
+        self.assertEqual(self.native.status[requested.battery], 'confirmed')
+        self.assertIn(requested.battery, self.native.owned_capacity)
+        self.assertGreater(self.units[requested.battery].ac.value, 0)
+        self.assertTrue(self.top_up.enabled)
+        self.assertIsNone(self.top_up._task)
+        self.assertTrue(all(Control.CAPACITY in scopes for scopes in self.native.armed.values()))
+
+    async def test_capacity_dispatch_resumes_after_failed_top_up_handoff_at_risk(self):
+        await self.capacity_resumes_after_failed_handoff(Risk.AT_RISK)
+
+    async def test_capacity_dispatch_resumes_after_failed_top_up_handoff_when_unavoidable(self):
+        await self.capacity_resumes_after_failed_handoff(Risk.UNAVOIDABLE)
 
 
 if __name__ == '__main__':

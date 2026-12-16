@@ -397,6 +397,17 @@ class BatteryControlManagerTests(unittest.IsolatedAsyncioTestCase):
         self.manager.disarm_for_policy_change({'top_up_target_soc': 75})
         self.assertTrue(self.manager.discharge_managed)
 
+    def test_capacity_status_reports_handoff_block_and_clears_after_recovery(self):
+        self.manager.start_automatic()
+        self.top_up.engaged = True
+        self.top_up.status = 'Could not confirm charging stopped; retrying in 30s'
+        self.assertTrue(self.manager.capacity_control_enabled)
+        self.assertEqual(self.manager.capacity_status,
+                         'Waiting for top-up to release battery control: '
+                         'Could not confirm charging stopped; retrying in 30s')
+        self.top_up.engaged = False
+        self.assertEqual(self.manager.capacity_status, 'Available to help limit quarter-hour import')
+
     def test_preference_update_refreshes_immediately_after_saving(self):
         self.refresh.side_effect = lambda: self.assertFalse(self.entry.options['capacity_protection'])
         self.manager.set_discharge_preference('capacity_protection', False)

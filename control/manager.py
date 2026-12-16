@@ -335,6 +335,8 @@ class BatteryControlManager:
     @property
     def capacity_status(self) -> str:
         if self.capacity_control_enabled:
+            if self._top_up.engaged:
+                return f"Waiting for top-up to release battery control: {self._top_up.status}"
             return "Available to help limit quarter-hour import"
         if not self._entry.options.get(CAPACITY_PROTECTION, True):
             return "Off · quarter-hour monitoring continues"

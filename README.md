@@ -18,6 +18,8 @@ to SOC** command, supervises native completion, and retries interrupted releases
 using standby -> Manual -> Self Consumption. Enable **Charge to SOC** on each
 battery in the Marstek integration. Missing or unconfirmed targets pause charging;
 HEMS does not fall back to unbounded forced charging.
+Capacity status now explains when a handoff blocks peak support. Regression
+tests verify that peak-support commands resume automatically after recovery.
 
 Release **0.7.20** replaces Winter energy preservation and the ordinary discharge
 threshold with a fixed **Peak protection reserve**, defaulting to **20%**.
@@ -352,6 +354,13 @@ notification, cleared after recovery; failures are also logged. Command faults
 that release successfully pause for 30 seconds before reassessing charging.
 The **Off-peak battery top-up** switch attributes give
 the detailed status when the strategy sensor reports `waiting`.
+
+Capacity protection remains enabled and keeps detecting quarter-hour risks while
+a top-up handoff is pending. Its status explicitly shows that it is waiting for
+top-up to release battery control, including the recovery reason. Discharge
+commands remain blocked until the release is verified to avoid opposing battery
+flows. After recovery, fresh peak-support decisions can dispatch immediately;
+the 30-second delay before another charging step does not delay capacity support.
 
 Temporary charge-power limits are restored only while their current readback
 still matches the value HEMS set. A newer manual setting is preserved and reported
