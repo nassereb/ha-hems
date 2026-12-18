@@ -13,9 +13,15 @@ The **Battery strategy** sensor is enabled by default. Its unique ID ends in
 Delete obsolete entities manually from Home Assistant's entity registry and update
 dashboards or automations that referenced them.
 
-Version **0.7.21** delegates off-peak charging steps to Marstek's native **Charge
-to SOC** command, supervises native completion, and retries interrupted releases
-using standby -> Manual -> Self Consumption. Enable **Charge to SOC** on each
+Version **0.7.22** releases RS485 directly when fresh readings confirm native
+charging has stopped in Self Consumption. HEMS never selects Manual during
+top-up release, because that can activate an onboard charging schedule. Fresh
+RS485-off, Self Consumption and stopped-power reports are required before
+restoring a temporary charge limit or starting another battery.
+
+Off-peak charging steps use Marstek's native **Charge to SOC** command, with
+supervision of native completion and retries for interrupted releases.
+Enable **Charge to SOC** on each
 battery in the Marstek integration. Missing or unconfirmed targets pause charging;
 HEMS does not fall back to unbounded forced charging.
 Capacity status now explains when a handoff blocks peak support. Regression
@@ -366,9 +372,16 @@ Temporary charge-power limits are restored only while their current readback
 still matches the value HEMS set. A newer manual setting is preserved and reported
 in a notification and the log. Unreadable limits keep recovery pending. On restart,
 HEMS can release an existing override when saved top-up is enabled, but does not
-guess the previous temporary power limit. The release sequence retains the
-standby -> Manual -> Self Consumption reset, followed by RS485-off and fresh
-readback checks. If an external command interrupts it, HEMS retries recovery.
+guess the previous temporary power limit. When fresh readings show Self
+Consumption and stopped charging, release goes directly to RS485-off.
+Interrupted or unconfirmed charges still receive a standby stop before
+RS485-off; recovery can restore Self Consumption from an idle Manual mode left
+by an earlier handover. HEMS never selects Manual or modifies onboard schedules.
+Every release requires fresh RS485-off, Self Consumption and AC power readbacks
+after the stop's settling period. RS485-off alone cannot confirm a stop. If
+charging resumes or any required reading cannot be verified, HEMS retains
+ownership, blocks the next top-up and retries recovery. These checks also apply
+while restoring the temporary charge limit.
 
 Marstek exposes two different SOC controls:
 

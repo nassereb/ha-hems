@@ -433,7 +433,7 @@ class OffPeakTopUp:
                                      "Check RS485 and battery settings. HEMS is retrying "
                                      "automatically and will not charge another battery meanwhile.")
 
-    async def _set_handover_mode(self, key: str, controls: TopUpControls, mode: WorkMode) -> None:
+    async def _set_handover_mode(self, key: str, controls: TopUpControls, mode: WorkMode) -> datetime:
         entity = self._telemetry.control_entity(key, "user_work_mode")
         if entity is None:
             raise HomeAssistantError("Verified Marstek work mode binding changed")
@@ -443,11 +443,21 @@ class OffPeakTopUp:
             key, controls, entity, "select_option", option=mode.value, handover_context=context
         )
         await self._wait(lambda: self._confirmed(entity, mode.value, after))
+        return after
 
     async def _release(self, key: str, controls: TopUpControls) -> None:
         self.status = "Releasing RS485 control"
         self._changed()
-        if self._value(controls.control, dt_util.utcnow()) != "off":
+        mode_entity = self._telemetry.control_entity(key, "user_work_mode")
+        fresh_after = dt_util.utcnow() - TOP_UP_MAX_AGE
+        stopped_in_self = (
+            mode_entity is not None
+            and self._confirmed(mode_entity, WorkMode.SELF.value, fresh_after)
+            and self._power_confirmed(key, fresh_after, charging=False)
+        )
+        # Native completion needs only RS485-off. Selecting Manual can activate
+        # an onboard charging schedule, even after Charge to SOC has stopped.
+        if not stopped_in_self and self._value(controls.control, dt_util.utcnow()) != "off":
             try:
                 after = await self._write(
                     key, controls, controls.mode, "select_option", option="standby"
@@ -456,29 +466,29 @@ class OffPeakTopUp:
                     lambda: self._confirmed(controls.mode, "standby", after)
                     and self._power_confirmed(key, after, charging=False)
                 )
-                await self._set_handover_mode(key, controls, WorkMode.MANUAL)
-                await self._set_handover_mode(key, controls, WorkMode.SELF)
             except (HomeAssistantError, TimeoutError):
-                # Still attempt the direct RS485 stop if the mode sequence cannot finish.
+                # Interrupted charges still get a direct stop if standby fails.
                 pass
-            finally:
-                self._mode_handover = None
         after = await self._write(key, controls, controls.control, "turn_off")
-        try:
-            await self._wait(
-                lambda: self._confirmed(controls.control, "off", after + _RELEASE_SETTLE)
-            )
-            # A failed handover may have left HEMS's intermediate Manual mode behind.
-            unit = self._frame.battery(key) if self._frame else None
-            if unit is not None and unit.mode is WorkMode.MANUAL:
-                await self._set_handover_mode(key, controls, WorkMode.SELF)
-            mode_entity = self._telemetry.control_entity(key, "user_work_mode")
-            await self._wait(
-                lambda: self._confirmed(controls.control, "off", after + _RELEASE_SETTLE)
+        after += _RELEASE_SETTLE
+
+        def released() -> bool:
+            return (
+                self._confirmed(controls.control, "off", after)
                 and mode_entity is not None
                 and self._confirmed(mode_entity, WorkMode.SELF.value, after)
                 and self._power_confirmed(key, after, charging=False)
             )
+
+        try:
+            await self._wait(
+                lambda: self._confirmed(controls.control, "off", after)
+            )
+            # A failed handover may have left HEMS's intermediate Manual mode behind.
+            unit = self._frame.battery(key) if self._frame else None
+            if unit is not None and unit.mode is WorkMode.MANUAL:
+                after = max(after, await self._set_handover_mode(key, controls, WorkMode.SELF))
+            await self._wait(released)
         finally:
             self._mode_handover = None
         if self.temporary_charge_limit is not None:
@@ -499,6 +509,7 @@ class OffPeakTopUp:
                 )
                 await self._wait(
                     lambda: self._confirmed(controls.charge_limit, previous, cap_after)
+                    and released()
                 )
             elif watts is None or not 0 <= watts <= MAX_TOP_UP_POWER_W:
                 raise HomeAssistantError("Charge limit readback is missing or invalid")
@@ -508,7 +519,10 @@ class OffPeakTopUp:
                 await self._notification(key, "A charge-power limit was changed outside HEMS "
                                          f"on {self._telemetry.names.get(key, key)}. "
                                          f"The newer {watts:g} W setting was preserved.", conflict=True)
-            self.temporary_charge_limit = None
+        # Recheck after cap restoration/notifications too: RS485-off alone must
+        # never free ownership if physical charging has resumed in the meantime.
+        await self._wait(released)
+        self.temporary_charge_limit = None
         self._owned = None
         self._session_charge_w = None
         self.native_target_soc = None
@@ -599,6 +613,8 @@ class OffPeakTopUp:
                 if unit is not None and unit.soc is not None and unit.soc >= goal:
                     # Let the native command finish; only the watchdog needs to stop
                     # a battery that fails to settle at its programmed target.
+                    # _release rechecks fresh Self Consumption and stopped power
+                    # to hand RS485 back directly, without activating Manual.
                     await self._wait(lambda: self._power_confirmed(key, after, charging=False),
                                      key, limit, at_target=True)
                     break

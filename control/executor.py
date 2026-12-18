@@ -193,20 +193,20 @@ class MarstekServiceAdapter:
                 and service == "select_option"
                 and unit is not None
                 and unit.ac is not None
+                and unit.ac.is_fresh(now, TOP_UP_MAX_AGE)
                 and abs(unit.ac.value) <= IDLE_W
                 and unit.max_discharge_w == 0
                 and force is not None
                 and force.state == "standby"
-                and (
-                    (unit.mode is WorkMode.SELF and data == {"option": WorkMode.MANUAL.value})
-                    or (unit.mode is WorkMode.MANUAL and data == {"option": WorkMode.SELF.value})
-                )
+                # Recovery may leave Manual; entering it can start onboard schedules.
+                and unit.mode is WorkMode.MANUAL
+                and data == {"option": WorkMode.SELF.value}
             )
         allowed_limit = False
         if entity == controls.charge_limit and service == "set_value":
             value = data.get("value")
             now = dt_util.utcnow()
-            rs485 = self._hass.states.get(controls.control)
+            rs485 = fresh_state(self._hass, controls.control, now, TOP_UP_MAX_AGE)
             unit = next((b for b in self._telemetry.batteries(now) if b.key == key), None)
             allowed_limit = (
                 type(value) is int
@@ -215,6 +215,7 @@ class MarstekServiceAdapter:
                 and unit is not None
                 and unit.mode is WorkMode.SELF
                 and unit.ac is not None
+                and unit.ac.is_fresh(now, TOP_UP_MAX_AGE)
                 and unit.ac.value >= -IDLE_W
                 and unit.capabilities.charge_w is not None
                 and unit.capabilities.charge_w.accepts(value)
