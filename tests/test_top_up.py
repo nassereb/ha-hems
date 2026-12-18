@@ -11,9 +11,9 @@ from unittest.mock import AsyncMock, Mock, patch
 from ha_boundaries import home_assistant_boundaries
 from test_pipelines import NOW, UNIT, PROOF, assessment
 from hems.const import DEFAULT_TOP_UP_POWER_W, TOP_UP_POWER, TOP_UP_TARGET
-from hems.models.readings import Reading
+from hems.models.readings import MeterSnapshot, Reading
 from hems.settings import number_value, update_number
-from hems.planning.capacity import Risk
+from hems.planning.capacity import CapacityEngine, Risk
 from hems.models.battery import NativeRange, Setting, Strategy, WorkMode
 from hems.control.live import LiveControlPipeline
 from hems.control.permissions import Control
@@ -318,6 +318,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.risk = Risk.WITHIN_TARGET
         self.grid_w = 200
         self.on_report = None
+        self.capacity_meter = None
         self.hass = SimpleNamespace(
             is_stopping=False,
             states=SimpleNamespace(get=self.states.get),
@@ -360,6 +361,8 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         capacity = assessment(self.risk, predicted=self.grid_w)
         capacity = replace(capacity, quarter=quarter_at(self.now), remaining_allowed_average_w=2500,
                            evidence=replace(capacity.evidence, as_of=self.now))
+        if self.capacity_meter is not None:
+            capacity = self.capacity_meter()
         self.current = TopUpFrame(self.now, tuple(self.units.values()), Reading(self.grid_w, self.now),
                                   capacity, False)
         if self.on_report is not None:
@@ -428,6 +431,171 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.units[key] = replace(self.units[key], soc=soc)
         self.report()
         await asyncio.wait_for(task, 1)
+
+    async def rollover(self):
+        """Use actual counter bracketing and energy budgets across the boundary."""
+        await self.charging()
+        self.grid_w = 2200  # Includes charging; adding the charge again would fail.
+        quarter = quarter_at(self.now)
+        engine = CapacityEngine(target_w=2500, local_tz=self.now.tzinfo)
+        def meter(at, counter):
+            return MeterSnapshot(Reading(self.grid_w, at), counter, None, None, None)
+        def counter(at):
+            return Reading(1000 + self.grid_w * (at - quarter.start).total_seconds() / 3600, at)
+        engine.observe(quarter.start, meter(quarter.start, counter(quarter.start)))
+        before = quarter.end - timedelta(seconds=12)
+        engine.observe(before, meter(before, counter(before)))
+        self.now = quarter.end - timedelta(seconds=1)
+        self.counter = counter(self.now)
+        self.capacity_meter = lambda: engine.observe(self.now, meter(self.now, self.counter))
+        self.report()
+        await asyncio.sleep(0)
+        self.assertTrue(self.current.has_headroom(self.now, 500, charge_w=500))
+        self.report(1)
+        self.assertIs(self.current.capacity.risk, Risk.WAITING)
+        self.assertIsNone(self.current.capacity.evidence)
+        return quarter.end
+
+    async def test_active_step_survives_two_second_meter_rollover(self):
+        await self.rollover()
+        before = list(self.writes)
+        await asyncio.sleep(0)
+        self.assertEqual(self.top_up.status, 'Charging')
+        self.now += timedelta(seconds=2)
+        self.counter = Reading(self.counter.value + self.grid_w * 3 / 3600, self.now)
+        self.report()
+        await asyncio.sleep(0)
+        self.assertIs(self.current.capacity.risk, Risk.WITHIN_TARGET)
+        self.assertEqual(self.writes, before)
+        self.assertEqual(self.native_goals, {'0': 25})
+        self.assertEqual(self.top_up._owned, '0')
+        await self.finish_step(25)
+        self.assertFalse(self.top_up.engaged)
+
+    async def test_rollover_rejects_insufficient_headroom_and_bad_data(self):
+        await self.rollover()
+        good = self.current
+        previous = self.top_up._rollover_from
+        bad_frames = {
+            'no margin': replace(good, grid=Reading(2400, self.now)),
+            'over target': replace(good, grid=Reading(2500, self.now)),
+            'missing grid': replace(good, grid=None),
+            'stale grid': replace(good, grid=Reading(100, self.now - timedelta(seconds=21))),
+            'future grid': replace(good, grid=Reading(100, self.now + timedelta(seconds=1))),
+            'stale frame': replace(good, now=self.now - timedelta(seconds=21)),
+            'stale meter': replace(good, capacity=replace(good.capacity, risk=Risk.STALE)),
+            'conflict': replace(good, capacity=replace(good.capacity, risk=Risk.METER_CONFLICT)),
+            'at risk': replace(good, capacity=replace(good.capacity, risk=Risk.AT_RISK)),
+            'native busy': replace(good, native_busy=True),
+            'changed target': replace(good, capacity=replace(good.capacity, target_w=2450)),
+            'stale battery': replace(good, batteries=tuple(
+                replace(unit, ac=Reading(unit.ac.value, self.now - timedelta(seconds=26)))
+                for unit in good.batteries)),
+        }
+        for reason, bad in bad_frames.items():
+            with self.subTest(reason=reason):
+                self.top_up._frame = good
+                self.top_up._rollover_from = previous
+                self.top_up.observe(bad)
+                self.assertFalse(self.top_up._may_continue('0'))
+        self.top_up._frame = good
+        self.top_up._rollover_from = previous
+        self.assertTrue(self.top_up._may_continue('0'))
+        # A previous within-target assessment is insufficient if its actual
+        # headroom check failed (e.g. the remaining energy budget was too small).
+        self.top_up._rollover_from = replace(previous, capacity=replace(
+            previous.capacity, remaining_allowed_average_w=2200))
+        self.assertFalse(self.top_up._may_continue('0'))
+        # A previously fresh counter can also expire during the gap.
+        self.top_up._rollover_from = replace(previous, capacity=replace(
+            previous.capacity, evidence=replace(previous.capacity.evidence,
+                as_of=self.now - timedelta(seconds=21))))
+        self.assertFalse(self.top_up._may_continue('0'))
+
+    async def test_insufficient_rollover_headroom_uses_existing_release(self):
+        await self.rollover()
+        task = self.top_up._task
+        self.grid_w = 2450
+        self.report(1)
+        await asyncio.wait_for(task, 1)
+        self.assertFalse(self.top_up.engaged)
+        self.assertEqual(self.units['0'].ac.value, 0)
+        self.assertEqual(self.states[self.bindings['0'].control].state, 'off')
+
+    async def test_new_quarter_budget_immediately_ends_rollover_allowance(self):
+        await self.rollover()
+        task = self.top_up._task
+        self.now += timedelta(seconds=2)
+        # A large new counter increment consumes headroom despite low live power.
+        self.counter = Reading(self.counter.value + 60, self.now)
+        self.report()
+        self.assertIs(self.current.capacity.risk, Risk.WITHIN_TARGET)
+        self.assertLess(self.current.capacity.remaining_allowed_average_w, 2300)
+        await asyncio.wait_for(task, 1)
+        self.assertFalse(self.top_up.engaged)
+        self.assertEqual(self.units['0'].ac.value, 0)
+
+    async def test_rollover_allowance_cannot_reopen_after_new_quarter_evidence(self):
+        await self.rollover()
+        waiting = self.current
+        self.now += timedelta(seconds=2)
+        self.counter = Reading(self.counter.value + self.grid_w * 3 / 3600, self.now)
+        self.report()
+        self.assertTrue(self.top_up._may_continue('0'))
+        self.assertIsNotNone(self.current.capacity.evidence)
+        self.top_up.observe(replace(self.current, capacity=replace(
+            waiting.capacity, elapsed_s=2, remaining_s=898)))
+        self.assertFalse(self.top_up._may_continue('0'))
+
+    async def test_rollover_deadline_is_not_extended_by_more_waiting_reports(self):
+        boundary = await self.rollover()
+        self.report(2)
+        await asyncio.sleep(0)
+        self.assertTrue(self.top_up._may_continue('0'))
+        self.report(2)
+        await asyncio.sleep(0)
+        self.assertTrue(self.top_up._may_continue('0'))
+        task = self.top_up._task
+        self.report(1)
+        self.assertEqual(self.now, boundary + timedelta(seconds=5))
+        self.assertFalse(self.top_up._may_continue('0'))
+        await asyncio.wait_for(task, 1)
+        self.assertFalse(self.top_up.engaged)
+
+    async def test_rollover_times_out_without_another_meter_event(self):
+        await self.rollover()
+        # Enter late in the fixed five-second window; keep a real advancing
+        # clock while emitting no further reports until the stop command.
+        self.report(4.95)
+        task = self.top_up._task
+        started = asyncio.get_running_loop().time()
+        def clock():
+            return self.now + timedelta(seconds=asyncio.get_running_loop().time() - started)
+        with patch('hems.control.top_up.dt_util.utcnow', side_effect=clock):
+            await asyncio.wait_for(task, 1)
+        self.assertFalse(self.top_up.engaged)
+        self.assertEqual(self.states[self.bindings['0'].control].state, 'off')
+        self.assertEqual(self.units['0'].ac.value, 0)
+
+    async def test_new_charge_is_blocked_during_rollover_gap(self):
+        await self.rollover()
+        before = list(self.writes)
+        self.assertFalse(self.current.has_headroom(self.now, charge_w=500))
+        self.assertFalse(self.top_up._may_continue())
+        self.top_up._charging_confirmed = False
+        self.assertFalse(self.top_up._may_continue('0'))
+        self.top_up._charging_confirmed = True
+        # Exercise admission with an idle fleet and no owned step as well.
+        idle = replace(self.current, batteries=tuple(replace(unit, ac=Reading(0, self.now))
+                                                   for unit in self.current.batteries))
+        other = OffPeakTopUp(self.hass, self.telemetry, self.top_up._adapter,
+                            self.now.tzinfo, Mock(), charge_w=500)
+        other.enable()
+        other._value = Mock(return_value='off')
+        other.observe(idle)
+        self.assertIsNone(other._task)
+        self.assertEqual(other.status, 'Waiting for grid headroom')
+        self.assertEqual(self.writes, before)
 
     async def test_manual_charge_and_failed_stop_recover_then_all_three_reach_target(self):
         self.assertEqual(await self.charging(), '0')

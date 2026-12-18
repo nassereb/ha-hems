@@ -32,6 +32,7 @@ _MARGIN_W = 100
 _DRIVER_ECHO = timedelta(seconds=4)
 _RELEASE_SETTLE = timedelta(seconds=2)
 _STOP_BUFFER = timedelta(seconds=30)
+_ROLLOVER_GRACE = timedelta(seconds=5)
 _WRITE_TIMEOUT = 15
 _READ_TIMEOUT = 35
 _RETRY_DELAYS = (30, 60, 120, 300)
@@ -63,10 +64,7 @@ class TopUpFrame:
     ) -> bool:
         capacity = self.capacity
         return (
-            not self.native_busy
-            and timedelta(0) <= now - self.now <= METER_MAX_AGE
-            and self.grid is not None
-            and self.grid.is_fresh(now, METER_MAX_AGE)
+            self.has_fresh_grid(now)
             and capacity.quarter == quarter_at(now)
             and capacity.risk is Risk.WITHIN_TARGET
             and capacity.evidence is not None
@@ -74,6 +72,14 @@ class TopUpFrame:
             and capacity.remaining_allowed_average_w is not None
             and max(0, self.grid.value + max(0, charge_w - already_charging_w)) + _MARGIN_W
             <= min(capacity.target_w, capacity.remaining_allowed_average_w)
+        )
+
+    def has_fresh_grid(self, now: datetime) -> bool:
+        return (
+            not self.native_busy
+            and timedelta(0) <= now - self.now <= METER_MAX_AGE
+            and self.grid is not None
+            and self.grid.is_fresh(now, METER_MAX_AGE)
         )
 
 
@@ -120,6 +126,8 @@ class OffPeakTopUp:
         self.native_target_soc: int | None = None
         self._bindings: dict[str, TopUpControls] = {}
         self._frame: TopUpFrame | None = None
+        self._rollover_from: TopUpFrame | None = None
+        self._charging_confirmed = False
         self._reports = asyncio.Event()
         self._task: asyncio.Task | None = None
         self._owned: str | None = None
@@ -219,6 +227,13 @@ class OffPeakTopUp:
         )
 
     def observe(self, frame: TopUpFrame) -> None:
+        if self._frame is not None and quarter_at(self._frame.now) != quarter_at(frame.now):
+            self._rollover_from = self._frame if self._charging_confirmed else None
+        if frame.capacity.quarter == quarter_at(frame.now) and (
+            frame.capacity.risk is not Risk.WAITING or frame.capacity.evidence is not None
+        ):
+            # Once evidence (or a fault) arrives, this quarter cannot reopen grace.
+            self._rollover_from = None
         self._frame = frame
         self._reports.set()
         if self._closed or self._task:
@@ -329,7 +344,67 @@ class OffPeakTopUp:
         if self.native_target_soc is not None and self.native_target_soc > self.target_soc:
             return False  # Replace a higher native target before allowing further charging.
         charging = max(0, -unit.ac.value) if unit is not None and unit.ac is not None else 0
-        return frame.has_headroom(now, charging, charge_w=self.charge_w)
+        return frame.has_headroom(now, charging, charge_w=self.charge_w) or (
+            key is not None and self._rollover_headroom(key, now)
+        )
+
+    def _rollover_headroom(self, key: str, now: datetime) -> bool:
+        """Bridge only the first missing energy report, never a new charge."""
+        frame = self._frame
+        quarter = quarter_at(now)
+        if (
+            not self._charging_confirmed or key != self._owned
+            or self.native_target_soc is None
+            or not quarter.start <= now < quarter.start + _ROLLOVER_GRACE
+            or frame is None or not frame.has_fresh_grid(now)
+            or not self._power_confirmed(key, now - TOP_UP_MAX_AGE, charging=True)
+        ):
+            return False
+        previous = self._rollover_from
+        if quarter_at(frame.now).end == quarter.start:
+            previous = frame  # No observation at all since the boundary yet.
+        elif not (
+            frame.capacity.quarter == quarter
+            and frame.capacity.risk is Risk.WAITING
+            and frame.capacity.evidence is None
+        ):
+            return False
+        unit = previous.battery(key) if previous is not None else None
+        return (
+            previous is not None
+            and previous.capacity.quarter.end == quarter.start
+            and timedelta(0) <= now - previous.now <= METER_MAX_AGE
+            and previous.capacity.evidence is not None
+            and timedelta(0) <= now - previous.capacity.evidence.as_of <= METER_MAX_AGE
+            and previous.capacity.target_w == frame.capacity.target_w
+            and unit is not None and unit.ac is not None
+            and unit.ac.is_fresh(previous.now, TOP_UP_MAX_AGE)
+            and previous.has_headroom(previous.now, max(0, -unit.ac.value), charge_w=self.charge_w)
+            # Grid power already includes this charge. Do not add it again or
+            # invent a zero-energy baseline for the unmeasured new quarter.
+            and max(0, frame.grid.value) + _MARGIN_W < frame.capacity.target_w
+        )
+
+    async def _wait_for_report(self) -> None:
+        """Recheck at the boundary and its fixed deadline even without events."""
+        now = dt_util.utcnow()
+        quarter = quarter_at(now)
+        deadline = quarter.start + _ROLLOVER_GRACE
+        if now >= deadline:
+            deadline = quarter.end
+        if self._frame is not None:
+            deadline = min(deadline, self._frame.now + METER_MAX_AGE)
+            if self._frame.grid is not None:
+                deadline = min(deadline, self._frame.grid.reported_at + METER_MAX_AGE)
+            evidence = self._frame.capacity.evidence
+            if evidence is None and self._rollover_from is not None:
+                evidence = self._rollover_from.capacity.evidence
+            if evidence is not None:
+                deadline = min(deadline, evidence.as_of + METER_MAX_AGE)
+        try:
+            await asyncio.wait_for(self._reports.wait(), max(0.001, (deadline - now).total_seconds()))
+        except TimeoutError:
+            pass
 
     async def _wait(
         self, check: Callable[[], bool], key: str | None = None, limit: int | None = None,
@@ -346,7 +421,10 @@ class OffPeakTopUp:
                 if check():
                     return
                 self._reports.clear()
-                await self._reports.wait()
+                if key is not None and self._charging_confirmed:
+                    await self._wait_for_report()
+                else:
+                    await self._reports.wait()
 
     async def _write(
         self, key: str, controls: TopUpControls, entity: str, service: str, **data
@@ -604,6 +682,7 @@ class OffPeakTopUp:
                 key,
                 limit,
             )
+            self._charging_confirmed = True
             self.status = "Charging"
             self._changed()
             while not self._closed:
@@ -642,13 +721,15 @@ class OffPeakTopUp:
                 ):
                     break
                 self._reports.clear()
-                await self._reports.wait()
+                await self._wait_for_report()
         except _PauseTopUp:
             pass
         except (HomeAssistantError, TimeoutError) as err:
             _LOGGER.warning("Top-up command unconfirmed for %s: %s", key, str(err) or type(err).__name__)
             fault = True
         finally:
+            self._charging_confirmed = False
+            self._rollover_from = None
             try:
                 if not self._closed and (requested or self.temporary_charge_limit is not None):
                     await self._release(key, controls)

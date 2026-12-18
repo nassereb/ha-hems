@@ -13,6 +13,10 @@ The **Battery strategy** sensor is enabled by default. Its unique ID ends in
 Delete obsolete entities manually from Home Assistant's entity registry and update
 dashboards or automations that referenced them.
 
+Version **0.7.23** lets a confirmed active top-up bridge up to five seconds of
+missing meter evidence at a quarter-hour boundary, subject to fresh grid power
+and demand headroom. New charges still require a usable capacity assessment.
+
 Version **0.7.22** releases RS485 directly when fresh readings confirm native
 charging has stopped in Self Consumption. HEMS never selects Manual during
 top-up release, because that can activate an onboard charging schedule. Fresh
@@ -338,6 +342,16 @@ Its current rules are:
   command, rounded down to that battery's supported whole-percent range.
 - Requires the expected controls on all three batteries, an idle eligible fleet,
   reliable readings, and enough quarter-hour import headroom.
+
+A confirmed active step may continue for less than **5 seconds from the quarter
+boundary** while waiting for the first new-quarter energy evidence. The previous
+quarter's last assessment must have passed the normal headroom check, and fresh
+grid import including the active charge plus the **100 W** margin must stay below
+the unchanged demand target. This allowance never starts a new charge or assumes
+missing import energy is zero. New-quarter evidence immediately restores the
+normal remaining-energy-budget checks. Stale or conflicting data, insufficient
+headroom, or the fixed deadline stops the step through the normal release path;
+the deadline is checked even when no further meter reports arrive.
 
 ```mermaid
 flowchart LR
