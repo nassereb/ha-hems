@@ -28,7 +28,6 @@ from .const import DOMAIN
 from .coordinator import HemsCoordinator
 from .models.state import HemsState
 from .diagnostics import readback, summary
-from .control.permissions import Permission
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -286,7 +285,7 @@ class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
             return result
         if self.entity_description.key == "verified_discharge":
             return {
-                "reason": "Approved envelope for armed native capabilities, not delivered power."
+                "reason": "Combined discharge limit for batteries managed by HEMS."
             }
         if self.entity_description.key != "battery_strategy":
             return None
@@ -302,10 +301,6 @@ class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
                     "battery": names[t.key],
                     "reserve_pct": t.reserve,
                     "max_discharge_w": t.discharge_w,
-                    "max_charge_w": t.charge_w,
-                    "discharge_cutoff_pct": t.discharge_cutoff,
-                    "charge_cutoff_pct": t.charge_cutoff,
-                    "preferred_mode": "anti_feed" if t.grid is None else t.grid.method,
                 }
                 for t in (plan.targets if plan else ())
             ],
@@ -331,7 +326,6 @@ class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
         request = c.battery_control.discharge_request
         result = []
         for b in c.data.fleet:
-            proof = c.battery_control.permissions.get(b.key, Permission())
             pending = request is not None and request.battery == b.key
             last = c.battery_control.last_confirmed.get(b.key, {})
             result.append(
@@ -350,7 +344,6 @@ class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
                     if last.get("setting") == Setting.DISCHARGE_W
                     else None,
                     "management": c.battery_control.unit_status(b.key),
-                    "remaining_checks": proof.discharge_requirements(),
                 }
             )
         return {

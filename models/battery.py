@@ -15,8 +15,6 @@ from .readings import Reading
 
 UNIT_LIMIT_W = 800
 FLEET_LIMIT_W = 2400
-GRID_SOC = 80
-SOLAR_SOC = 100
 EMERGENCY_SOC = 10
 IDLE_W = 30
 DISCHARGE_STOP_TOLERANCE_W = 5
@@ -31,13 +29,6 @@ class WorkMode(StrEnum):
     TRADE = "trade_mode"
 
 
-class GridMethod(StrEnum):
-    """Native mechanisms that can represent a bounded grid-charging lease."""
-
-    SCHEDULE = "bounded_schedule"
-    MANUAL = "expiring_manual"
-
-
 class Strategy(StrEnum):
     """The planner's household operating decision, also exposed in HA status."""
 
@@ -46,8 +37,6 @@ class Strategy(StrEnum):
     PRESERVE = "preserve"
     SELF_CONSUMPTION = "self_consumption"
     SOLAR = "solar"
-    GRID_CHARGE = "grid_charge"
-    GRID_BLOCKED = "grid_blocked"
     CAPACITY = "capacity"
 
 
@@ -73,46 +62,13 @@ class NativeRange:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Capabilities:
-    """Available settings and the battery behaviors approved for control.
-
-    Telemetry supplies native ranges; the live pipeline adds behavior flags from
-    configured permissions. An exposed entity alone does not prove its behavior.
-    """
+    """Native modes and number ranges supplied by Marstek telemetry."""
 
     self_mode: bool = False
     charge_w: NativeRange | None = None
     discharge_w: NativeRange | None = None
     charge_soc: NativeRange | None = None
     discharge_soc: NativeRange | None = None
-    self_limits: bool = False
-    limits_across_modes: bool = False
-    zero_charge: bool = False
-    zero_discharge: bool = False
-    solar_only: bool = False
-    native_soc_limits: bool = False
-    manufacturer_floor: int | None = None
-    owner_capacity_floor: int | None = None  # HEMS policy only; never a hardware cutoff.
-    safe_self_transition: bool = False
-    # Non-None only with verified one-shot expiry, SOC stop, cancellation/readback and safe return.
-    bounded_grid: GridMethod | None = None
-
-    @property
-    def effective_floor(self) -> int | None:
-        if self.manufacturer_floor is None:
-            return None
-        native_min = (
-            self.discharge_soc.minimum if self.native_soc_limits and self.discharge_soc else 0
-        )
-        return max(EMERGENCY_SOC, self.manufacturer_floor, native_min)
-
-
-@dataclass(frozen=True, slots=True)
-class GridLease:
-    """Power and expiry for an independently verified native grid-charge lease."""
-
-    method: GridMethod
-    watts: int
-    expires_at: datetime
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -132,19 +88,21 @@ class Battery:
     max_discharge_w: float | None = None
     charge_cutoff: float | None = None
     discharge_cutoff: float | None = None
-    grid_lease: GridLease | None = None  # Must come from verified native readback, not a proposal.
 
-
-@dataclass(frozen=True, slots=True)
-class SiteLimits:
-    """Installation power ceilings and approval for batteries to share P1 control.
-
-    Limits include affected circuits and PV; None means the ceiling is unverified.
-    """
-
-    discharge_w: int | None = None
-    charge_w: int | None = None
-    shared_p1: bool = False
+    @property
+    def discharge_ready(self) -> bool:
+        limit = self.capabilities.discharge_w
+        return (
+            self.mode is WorkMode.SELF
+            and self.capabilities.self_mode
+            and limit is not None
+            and limit.accepts(0)
+            and self.soc is not None
+            and 0 <= self.soc <= 100
+            and self.max_discharge_w is not None
+            and isfinite(self.max_discharge_w)
+            and self.max_discharge_w >= 0
+        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -154,11 +112,8 @@ class FleetSnapshot:
     now: datetime
     batteries: tuple[Battery, ...] = ()
     grid: Reading[float] | None = None
-    solar_w: float | None = None
-    off_peak_until: datetime | None = None  # Only from a confirmed tariff + fresh meter register.
     capacity_risk: Risk = Risk.WAITING
     reduction_w: float | None = None
-    allowed_import_w: float | None = None
     peak_correction_w: float | None = None  # Signed adjustment to existing peak support.
     capacity_excluded: frozenset[str] = frozenset()  # E.g. a battery still owned by top-up.
 
@@ -193,10 +148,7 @@ def capacity_fleet(s: FleetSnapshot) -> tuple[FleetSnapshot, float]:
         if (
             b.key not in s.capacity_excluded
             and aligned and -IDLE_W <= b.ac.value <= UNIT_LIMIT_W
-            and b.mode is WorkMode.SELF and b.grid_lease is None
-            and b.soc is not None and 0 <= b.soc <= 100
-            and all(value is not None and isfinite(value) and value >= 0
-                    for value in (b.max_charge_w, b.max_discharge_w))
+            and b.discharge_ready
         ):
             eligible.append(b)
         else:
@@ -237,11 +189,6 @@ class Target:
     key: str
     reserve: int
     discharge_w: int = 0
-    charge_w: int = 0
-    solar: bool = False
-    charge_cutoff: int | None = None
-    discharge_cutoff: int | None = None
-    grid: GridLease | None = None
 
 
 class Setting(StrEnum):
@@ -252,8 +199,6 @@ class Setting(StrEnum):
     CHARGE_SOC = "charging_cutoff_capacity"
     DISCHARGE_SOC = "discharging_cutoff_capacity"
     MODE = "user_work_mode"
-    START_GRID = "arm_bounded_grid_charge"
-    STOP_GRID = "cancel_bounded_grid_charge"
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,7 +207,7 @@ class Proposal:
 
     battery: str
     setting: Setting
-    value: int | WorkMode | GridLease | None
+    value: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,5 +222,4 @@ class BatteryPlan:
     net_demand_w: float | None = None
     reserve: int | None = None
     targets: tuple[Target, ...] = ()  # What policy models; never an executable command.
-    proposals: tuple[Proposal, ...] = ()  # Next steps only, after the capability/safety gate.
     blocked: tuple[str, ...] = ()

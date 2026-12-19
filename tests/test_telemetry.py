@@ -1,16 +1,15 @@
 """Read-boundary and coordinator wiring tests with real telemetry adapters."""
 
 import support  # noqa: F401
-from dataclasses import FrozenInstanceError, asdict
+from dataclasses import FrozenInstanceError
 from datetime import timedelta
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from ha_boundaries import home_assistant_boundaries
-from test_pipelines import NOW, PROOF, assessment
+from test_pipelines import NOW, assessment
 from hems.const import GRID_POWER, IMPORT_ENERGY, MONTHLY_PEAK, NATIVE_DEMAND, TARIFF_REGISTER
-from hems.control.permissions import NATIVE_PERMITS
 from hems.models.battery import WorkMode
 from hems.diagnostics import summary
 from hems.settings import number_value, update_number
@@ -34,7 +33,6 @@ ROLES = {
 OPTIONS = {
     'battery_devices': ['battery'], 'measured_pv': 'sensor.custom_pv',
     'load_sources': {'washer_power': 'sensor.custom_washer'},
-    NATIVE_PERMITS: {'battery': asdict(PROOF)},
 }
 
 
@@ -203,7 +201,7 @@ class TelemetryTests(unittest.TestCase):
 
     def test_refresh_collects_once_for_live_control(self):
         coordinator = self.coordinator()
-        coordinator.native.armed = {'battery': frozenset()}
+        coordinator.native.armed = {'battery'}
         coordinator.native.observe = Mock()
         with patch.object(coordinator.telemetry, 'read', wraps=coordinator.telemetry.read) as read:
             coordinator.refresh_snapshot()

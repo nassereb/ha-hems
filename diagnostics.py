@@ -18,16 +18,6 @@ if TYPE_CHECKING:
     from .coordinator import HemsCoordinator
 
 
-COMMISSIONING = {
-    "Electrical": "Circuit limits, combined inverter allowance including PV, Synergrid and Fluvius",
-    "Marstek firmware": "Shared P1, zero/cross-mode limits, SOC cutoffs, fallback and restart",
-    "Solar above 80%": "Native solar-only behavior and safe cutoff transitions",
-    "BasicFix tariff": "Confirm contract periods; the meter register alone is not authorization",
-    "Off-peak expiry": "Native one-shot expiry, 80% SOC stop and verified cancellation without HA",
-    "Bosch wash control": "Pause/resume and remote control not commissioned; monitor-only",
-    "Automation ownership": "Reconcile existing manual and legacy writers before any live control",
-}
-
 def _age(reading: Reading | None, now: datetime) -> float | None:
     return round(max(0.0, (now - reading.reported_at).total_seconds()), 1) if reading else None
 
@@ -41,7 +31,6 @@ def readback(b: Battery, name: str, last: Battery | None) -> dict:
     return {
         "name": name,
         "available": battery_available(b),
-        "native_control_verified": b.capabilities.self_limits,
         "soc_pct": b.soc,
         "ac_w": round(b.ac.value) if b.ac is not None else None,
         "mode": b.mode.value if b.mode is not None else None,
@@ -89,8 +78,7 @@ def summary(coordinator: HemsCoordinator) -> dict:
             if any(a.load is Load.WASHER and a.operation for a in state.appliances)
             else "State unavailable or not bound",
         },
-        "approved_discharge_w": state.live.authorized_discharge_w,
-        "commissioning": COMMISSIONING,
+        "managed_discharge_limit_w": state.live.authorized_discharge_w,
     }
 
 

@@ -34,8 +34,7 @@ from ..telemetry.marstek import (
     fresh_state,
     top_up_soc_range,
 )
-from .permissions import SOLAR_LIMIT_W, Control, Permission
-from ..const import DEFAULT_TOP_UP_POWER_W, TOP_UP_POWER
+from ..const import DEFAULT_TOP_UP_POWER_W, MAX_TOP_UP_POWER_W, TOP_UP_POWER
 from ..settings import NUMBERS
 
 _LOGGER = logging.getLogger(__name__)
@@ -43,7 +42,6 @@ _WRITE_TIMEOUT = 15
 _READ_TIMEOUT = 35
 _DRIVER_ECHO = timedelta(seconds=4)
 _DWELL = timedelta(seconds=30)
-_AC_TOLERANCE_W = 5
 _ATTR = {
     Setting.CHARGE_W: "max_charge_w",
     Setting.DISCHARGE_W: "max_discharge_w",
@@ -51,20 +49,7 @@ _ATTR = {
     Setting.DISCHARGE_SOC: "discharge_cutoff",
     Setting.MODE: "mode",
 }
-_SCOPE = {
-    Control.DISCHARGE: {Setting.DISCHARGE_W},
-    Control.CAPACITY: {Setting.DISCHARGE_W},
-    Control.RESERVE: {Setting.DISCHARGE_W, Setting.DISCHARGE_SOC},
-    Control.CHARGE: {Setting.CHARGE_W, Setting.CHARGE_SOC},
-    Control.MODE: {Setting.MODE},
-}
-_HARD_LIMIT = {
-    Setting.DISCHARGE_W: UNIT_LIMIT_W,
-    Setting.CHARGE_W: SOLAR_LIMIT_W,
-    Setting.DISCHARGE_SOC: 100,
-    Setting.CHARGE_SOC: 100,
-}
-type Candidate = tuple[Proposal, Control]
+type Candidate = tuple[Proposal, bool]  # The second value marks peak support.
 
 
 async def async_require_admin(hass: HomeAssistant, context: Context | None) -> None:
@@ -96,19 +81,12 @@ class MarstekServiceAdapter:
         self._telemetry = telemetry
 
     def target(self, p: Proposal) -> str | None:
-        if p.setting not in _ATTR:
+        if p.setting is not Setting.DISCHARGE_W:
             return None
         entity = self._telemetry.control_entity(p.battery, p.setting)
-        domain, service = (
-            ("select", "select_option") if p.setting is Setting.MODE else ("number", "set_value")
-        )
-        return (
-            entity
-            if entity
-            and entity.startswith(f"{domain}.")
-            and self._hass.services.has_service(domain, service)
-            else None
-        )
+        if entity and entity.startswith("number.") and self._hass.services.has_service("number", "set_value"):
+            return entity
+        return None
 
     def read(self, p: Proposal, now: datetime):
         return self._telemetry.control_readback(p.battery, p.setting, now)
@@ -117,18 +95,11 @@ class MarstekServiceAdapter:
         entity = self.target(p)
         if entity is None or entity != expected_entity:
             raise HomeAssistantError("Verified Marstek entity binding changed")
-        if p.setting is Setting.MODE and p.value is WorkMode.SELF:
-            domain, service, field = "select", "select_option", "option"
-        elif (
-            p.setting in _HARD_LIMIT
-            and type(p.value) is int
-            and 0 <= p.value <= _HARD_LIMIT[p.setting]
-        ):
-            domain, service, field = "number", "set_value", "value"
-        else:
-            raise HomeAssistantError("Unsupported native Marstek command")
+        if type(p.value) is not int or not 0 <= p.value <= UNIT_LIMIT_W:
+            raise HomeAssistantError("Unsupported native Marstek discharge cap")
         await self._hass.services.async_call(
-            domain, service, {"entity_id": entity, field: p.value}, blocking=True, context=context
+            "number", "set_value", {"entity_id": entity, "value": p.value},
+            blocking=True, context=context,
         )
 
     async def write_top_up(
@@ -229,7 +200,7 @@ class MarstekServiceAdapter:
                     and restore_from is None
                     or restore_from == charge_w
                     and unit.max_charge_w == restore_from
-                    and charge_w < value <= SOLAR_LIMIT_W
+                    and charge_w < value <= MAX_TOP_UP_POWER_W
                 )
             )
         permitted = (
@@ -254,8 +225,8 @@ class Pending:
     """A proposed write and the baseline that must still hold before sending it."""
 
     proposal: Proposal
-    scope: Control
-    before: int | float | WorkMode
+    peak: bool
+    before: float
     signature: tuple
     entity: str
     clock: datetime
@@ -265,7 +236,7 @@ class Pending:
 class NativeExecutor:
     """Execute one native setting change at a time and confirm fresh readback.
 
-    Tracks armed scopes, expected settings and a persistent command journal.
+    Tracks managed batteries, expected settings and a persistent command journal.
     Uncertain writes require reconciliation rather than blind replay or rollback;
     OffPeakTopUp manages its own charging and release retries separately.
     """
@@ -278,20 +249,16 @@ class NativeExecutor:
         frame: Callable[[datetime], FleetSnapshot],
         candidate: Callable[[FleetSnapshot], Candidate | None],
         changed: Callable[[], None],
-        *,
-        automatic_management: Callable[[], bool] = lambda: False,
     ) -> None:
         self._hass = hass
         self._adapter = adapter
         self._frame = frame
         self._candidate = candidate
         self._changed = changed
-        self._automatic_management = automatic_management
         self._store = Store[dict[str, Any]](
             hass, 1, f"hems.{entry_id}.native_pending", atomic_writes=True
         )
-        self.armed: dict[str, frozenset[Control]] = {}
-        self.owned_stops: dict[str, int] = {}
+        self.armed: set[str] = set()
         self.owned_capacity: set[str] = set()
         self.status: dict[str, str] = {}
         self.last_confirmed: dict[str, dict] = {}
@@ -327,77 +294,30 @@ class NativeExecutor:
 
     @property
     def discharge_request(self) -> Proposal | None:
-        pending = self._pending
-        if pending and pending.proposal.setting is Setting.DISCHARGE_W:
-            return pending.proposal
-        return None
+        return self._pending.proposal if self._pending else None
 
     @property
     def needs_reconciliation(self) -> bool:
         return self._journal is not None and self._pending is None
 
-    def arm(self, key: str, scope: Control, proof: Permission) -> None:
-        if self._closed or self._task is not None or not proof.allows(scope):
-            raise HomeAssistantError(
-                "Control is busy or the independent commissioning checks are incomplete"
-            )
+    def arm(self, key: str) -> None:
+        if self._closed or self._task is not None:
+            raise HomeAssistantError("Battery control is busy")
         if self._journal is not None:
             raise HomeAssistantError(
                 "Acknowledge the uncertain native command after checking the device"
             )
         now = dt_util.utcnow()
-        s = self._frame(now)
-        unit = next((b for b in s.batteries if b.key == key), None)
-        if (
-            unit is None
-            or unit.ac is None
-            or unit.mode is None
-            or unit.soc is None
-            or unit.max_charge_w is None
-            or unit.max_discharge_w is None
-        ):
-            raise HomeAssistantError("Fresh native mode, SOC, AC and cap readbacks are required")
-        if scope is not Control.MODE and unit.mode is not WorkMode.SELF:
+        unit = next((b for b in self._frame(now).batteries if b.key == key), None)
+        if unit is None or unit.ac is None or not unit.ac.is_fresh(now, TOP_UP_MAX_AGE):
+            raise HomeAssistantError("Fresh battery power readings are required")
+        if unit.mode is not WorkMode.SELF:
             raise HomeAssistantError("Unit must already be in native Self Consumption")
-        if proof.owner_ordinary_cap and (
-            not unit.capabilities.self_mode
-            or (limit := unit.capabilities.discharge_w) is None
-            or not limit.accepts(0)
-        ):
-            raise HomeAssistantError("Native discharge setting must offer a 0 W request")
-        if scope is Control.MODE and (
-            unit.mode is not WorkMode.MANUAL
-            or unit.max_charge_w != 0
-            or unit.max_discharge_w != 0
-            or abs(unit.ac.value) > _AC_TOLERANCE_W
-        ):
-            raise HomeAssistantError(
-                "Return requires idle Manual with both verified native caps at zero"
-            )
-        if key in self.armed and _signature(unit) != self._expected.get(key):
-            if not self._automatic_management():
-                self.disarm(key, reason="external_change_disarmed")
-                raise HomeAssistantError("The native baseline changed; inspect it before re-arming")
-        required = {
-            Control.DISCHARGE: (Setting.DISCHARGE_W,),
-            Control.CAPACITY: (Setting.DISCHARGE_W,),
-            Control.CHARGE: (Setting.CHARGE_W, Setting.CHARGE_SOC),
-            Control.MODE: (Setting.MODE,),
-            Control.RESERVE: (
-                (Setting.DISCHARGE_SOC,)
-                if proof.native_discharge_soc and unit.discharge_cutoff is not None
-                else (Setting.DISCHARGE_W,)
-            ),
-        }[scope]
-        if any(self._adapter.target(Proposal(key, setting, None)) is None for setting in required):
-            raise HomeAssistantError("Required native Marstek setting or HA service is unavailable")
-        if (
-            scope is Control.RESERVE
-            and required == (Setting.DISCHARGE_W,)
-            and not (proof.self_discharge and proof.zero_discharge and proof.unit_discharge_w)
-        ):
-            raise HomeAssistantError("No verified native cutoff or discharge-stop fallback")
-        self.armed[key] = self.armed.get(key, frozenset()) | {scope}
+        if not unit.discharge_ready:
+            raise HomeAssistantError("Fresh SOC and a native discharge setting supporting 0 W are required")
+        if self._adapter.target(Proposal(key, Setting.DISCHARGE_W, None)) is None:
+            raise HomeAssistantError("Native Marstek discharge setting or HA service is unavailable")
+        self.armed.add(key)
         self._expected[key] = _signature(unit)
         self.status[key] = "armed"
         self._changed()
@@ -418,17 +338,11 @@ class NativeExecutor:
         self.status[key] = "reconciled_disarmed"
         self._changed()
 
-    def disarm(self, key: str, scope: Control | None = None, *, reason: str = "disarmed") -> None:
-        remaining = self.armed.get(key, frozenset()) - {scope} if scope else frozenset()
-        if remaining:
-            self.armed[key] = remaining
-        else:
-            self.armed.pop(key, None)
-            self._expected.pop(key, None)
-        if scope in {None, Control.RESERVE}:
-            self.owned_stops.pop(key, None)
-        if scope in {None, Control.CAPACITY}:
-            self.owned_capacity.discard(key)
+    def disarm(self, key: str, *, reason: str = "disarmed") -> None:
+        self.armed.discard(key)
+        self._expected.pop(key, None)
+        self._external_versions.pop(key, None)
+        self.owned_capacity.discard(key)
         self.status[key] = reason
         self._changed()
 
@@ -450,14 +364,10 @@ class NativeExecutor:
             )
         )
         if not own:
-            if self._automatic_management():
-                self._external_versions[key] = self._external_versions.get(key, 0) + 1
-                self.status[key] = "reconciling_settings"
-                if change.setting is Setting.DISCHARGE_W:
-                    self.owned_stops.pop(key, None)
-                    self.owned_capacity.discard(key)
-            else:
-                self.disarm(key, reason="external_change_disarmed")
+            self._external_versions[key] = self._external_versions.get(key, 0) + 1
+            self.status[key] = "reconciling_settings"
+            if change.setting is Setting.DISCHARGE_W:
+                self.owned_capacity.discard(key)
         return bool(
             own and (context.id == self._context.id or context.parent_id == self._context.id)
         )
@@ -490,47 +400,35 @@ class NativeExecutor:
                 and expected[0] == temporary_charge_limit[1]
             ):
                 b = replace(b, max_charge_w=temporary_charge_limit[1])
-            if (
-                b.ac is None
-                or b.soc is None
-                or b.mode is None
-                or (b.max_charge_w is None or b.max_discharge_w is None)
-            ):
-                if self._automatic_management():
-                    self.status[b.key] = "waiting_for_readings"
-                else:
-                    self.disarm(b.key, reason="native_telemetry_lost_disarmed")
-            elif _signature(b) != expected:
-                if self._automatic_management():
-                    self._expected[b.key] = _signature(b)
-                    self.status[b.key] = "reconciling_settings"
-                else:
-                    self.disarm(b.key, reason="external_change_disarmed")
+            if b.ac is None or b.soc is None or b.mode is None or b.max_discharge_w is None:
+                self.status[b.key] = "waiting_for_readings"
+            elif (signature := _signature(b)) != expected:
+                if expected is not None and b.max_discharge_w != expected[1]:
+                    self.owned_capacity.discard(b.key)
+                self._expected[b.key] = signature
+                self.status[b.key] = "reconciling_settings"
             elif self.status.get(b.key) == "waiting_for_readings":
                 self.status[b.key] = "armed"
-        if not self.active or (candidate := self._candidate(s)) is None:
+        if (candidate := self._candidate(s)) is None:
             return
-        p, scope = candidate
-        is_reserve_stop = (
-            p.setting is Setting.DISCHARGE_W and p.value == 0 and scope is Control.RESERVE
-        )
-        if self._settle_until is not None and s.now < self._settle_until and not is_reserve_stop:
+        p, peak = candidate
+        if self._settle_until is not None and s.now < self._settle_until and p.value != 0:
             return
         unit = next((b for b in s.batteries if b.key == p.battery), None)
-        if unit is None or p.setting not in _SCOPE[scope] or p.value is None:
+        if unit is None or p.battery not in self.armed or p.setting is not Setting.DISCHARGE_W:
             return
-        before = getattr(unit, _ATTR[p.setting])
+        before = unit.max_discharge_w
         target = self._adapter.target(p)
-        if before is None or target is None or before == p.value:
+        if p.value is None or before is None or target is None or before == p.value:
             return
-        self._pending = Pending(p, scope, before, _signature(unit), target, s.now,
+        self._pending = Pending(p, peak, before, _signature(unit), target, s.now,
                                 self._external_versions.get(p.battery, 0))
         self._task = self._hass.async_create_background_task(
             self._execute(self._pending), "HEMS native Marstek command"
         )
 
     def _still_armed(self, pending: Pending) -> bool:
-        return not self._closed and pending.scope in self.armed.get(pending.proposal.battery, ())
+        return not self._closed and pending.proposal.battery in self.armed
 
     async def _execute(self, pending: Pending) -> None:
         p = pending.proposal
@@ -557,18 +455,15 @@ class NativeExecutor:
                 or _signature(unit) != pending.signature
                 or old is None
                 or old.value != pending.before
-                or self._candidate(s) != (p, pending.scope)
+                or self._candidate(s) != (p, pending.peak)
             ):
                 await self._save_verified({})
                 self._journal = None
                 self._settle_until = now + _DWELL
                 if self._still_armed(pending):
-                    if self._automatic_management():
-                        if unit is not None:
-                            self._expected[key] = _signature(unit)
-                        self.status[key] = "reconciling_settings"
-                    else:
-                        self.disarm(key, reason="precondition_changed_disarmed")
+                    if unit is not None:
+                        self._expected[key] = _signature(unit)
+                    self.status[key] = "reconciling_settings"
                 return
             self.status[key] = "awaiting_readback"
             self._context = Context()
@@ -591,17 +486,12 @@ class NativeExecutor:
                     ):
                         raise HomeAssistantError("Native readback lost")
                     expected = list(pending.signature)
-                    expected[list(_ATTR).index(p.setting)] = p.value
+                    expected[1] = p.value
                     signature = _signature(unit)
-                    changed = any(
-                        signature[i] != value for i, value in enumerate(pending.signature)
-                        if i != list(_ATTR).index(p.setting)
-                    )
-                    if signature not in (pending.signature, tuple(expected)) and not self._automatic_management():
-                        raise HomeAssistantError("Another native setting changed during write")
+                    changed = signature[:1] != pending.signature[:1] or signature[2:] != pending.signature[2:]
                     if read.reported_at > after + _DRIVER_ECHO:
                         external_edit = self._external_versions.get(key, 0) > pending.external_version
-                        if self._automatic_management() and (changed or external_edit):
+                        if changed or external_edit:
                             # The write completed and fresh telemetry establishes the new
                             # baseline. Replan instead of replaying the obsolete request.
                             if unit.ac.reported_at > after + _DRIVER_ECHO:
@@ -609,14 +499,17 @@ class NativeExecutor:
                                 self._journal = None
                                 self._expected[key] = _signature(unit)
                                 self.status[key] = "reconciling_settings"
-                                self.owned_stops.pop(key, None)
                                 self.owned_capacity.discard(key)
                                 return
                             await asyncio.sleep(0.5)
                             continue
                         if read.value != p.value:
                             raise HomeAssistantError("Settled device readback disagrees")
-                        elif signature == tuple(expected) and self._confirmed_power(p, unit, after):
+                        if (
+                            signature == tuple(expected)
+                            and unit.ac.reported_at > after + _DRIVER_ECHO
+                            and unit.ac.value <= p.value + DISCHARGE_STOP_TOLERANCE_W
+                        ):
                             break
                     await asyncio.sleep(0.5)
             await self._save_verified({})
@@ -630,20 +523,15 @@ class NativeExecutor:
                     "value": p.value,
                     "confirmed_at": now.isoformat(),
                 }
-                if p.setting is Setting.DISCHARGE_W:
-                    if pending.scope is Control.RESERVE and p.value == 0:
-                        self.owned_stops[key] = int(pending.before)
-                    elif p.value > 0:
-                        self.owned_stops.pop(key, None)
-                    if pending.scope is Control.CAPACITY and p.value > 0:
-                        self.owned_capacity.add(key)
-                    elif p.value == 0:
-                        self.owned_capacity.discard(key)
+                if pending.peak and p.value > 0:
+                    self.owned_capacity.add(key)
+                else:
+                    self.owned_capacity.discard(key)
         except asyncio.CancelledError:
             self.disarm(key, reason="interrupted_reconciliation_required")
             raise
         except Exception as err:
-            for other in tuple(self.armed.keys() - {key}):
+            for other in tuple(self.armed - {key}):
                 self.disarm(other, reason="site_reconciliation_required")
             self.disarm(key, reason="command_uncertain_reconciliation_required")
             _LOGGER.warning(
@@ -654,19 +542,6 @@ class NativeExecutor:
             current = dt_util.utcnow()
             self._settle_until = max(pending.clock, current) + _DWELL
             self._changed()
-
-    @staticmethod
-    def _confirmed_power(p: Proposal, unit: Battery, after: datetime) -> bool:
-        if unit.ac.reported_at <= after + _DRIVER_ECHO:
-            return False
-        w = unit.ac.value
-        if p.setting is Setting.DISCHARGE_W:
-            return w <= p.value + DISCHARGE_STOP_TOLERANCE_W
-        if p.setting is Setting.CHARGE_W:
-            return -w <= p.value + _AC_TOLERANCE_W
-        if p.setting is Setting.MODE:
-            return abs(w) <= _AC_TOLERANCE_W and unit.max_charge_w == unit.max_discharge_w == 0
-        return True
 
     def close(self) -> None:
         self._closed = True

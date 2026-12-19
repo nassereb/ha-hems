@@ -26,7 +26,6 @@ from .models.battery import (
 from .planning.capacity import CapacityAssessment, CapacityEngine, Risk
 from .const import (
     CAPACITY_TARGET,
-    AUTOMATIC_MANAGEMENT,
     DEFAULT_CAPACITY_TARGET_W,
     DOMAIN,
     RECONCILE_INTERVAL,
@@ -65,12 +64,8 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
             local_tz=local_tz,
         )
         self.telemetry = HemsTelemetry(hass, entry.data, entry.options)
-        permissions = BatteryControlManager.load_permissions(
-            self.telemetry.marstek.names, entry.options
-        )
         self.live = LiveControlPipeline(
-            local_tz=local_tz,
-            options=lambda: self.config_entry.options, permissions=permissions,
+            options=lambda: self.config_entry.options, battery_keys=self.telemetry.marstek.names,
         )
         adapter = MarstekServiceAdapter(hass, self.telemetry.marstek)
         self.native = NativeExecutor(
@@ -80,7 +75,6 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
             self._live_frame,
             self._native_candidate,
             self._queue_refresh,
-            automatic_management=lambda: self.config_entry.options.get(AUTOMATIC_MANAGEMENT, False),
         )
         self.top_up = OffPeakTopUp(
             hass, self.telemetry.marstek, adapter, local_tz, self._queue_refresh,
@@ -90,7 +84,7 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
         self.battery_control = BatteryControlManager(
             hass, entry, telemetry=self.telemetry.marstek,
             native=self.native, live=self.live, top_up=self.top_up,
-            permissions=permissions, refresh=self._refresh_control,
+            refresh=self._refresh_control,
             state=lambda: self.data,
         )
         self._last_success: datetime | None = None
@@ -109,7 +103,6 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
         target = number_value(options, CAPACITY_TARGET)
         top_up_power = NUMBERS[TOP_UP_POWER].validate(number_value(options, TOP_UP_POWER))
         top_up_target = NUMBERS[TOP_UP_TARGET].validate(number_value(options, TOP_UP_TARGET))
-        self.battery_control.disarm_for_policy_change(options)
         if not self.hass.config_entries.async_update_entry(self.config_entry, options=options):
             return
         self._capacity.configure_target(target)
@@ -244,7 +237,7 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
         return self.live.frame(
             now=snapshot.observed_at, capacity=capacity,
             grid=snapshot.meter.power, counter=snapshot.meter.imported_energy,
-            fleet=snapshot.fleet, pv=snapshot.measured_pv,
+            fleet=snapshot.fleet,
             executor=self.native,
         )
 

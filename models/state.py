@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class LiveControlResult:
-    """The current live plan and approved discharge envelope after evaluation.
+    """The current live plan and managed discharge limit after evaluation.
 
     Authority describes what control may request; actual power comes from readings.
     """

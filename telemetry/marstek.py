@@ -180,7 +180,7 @@ class MarstekTelemetry:
     """Read the selected batteries and expose their verified entity bindings.
 
     Rejects stale or invalid readings, preserves report times, and reports native
-    setting transitions. Firmware behavior permissions are supplied separately.
+    setting transitions.
     """
 
     def __init__(self, hass: HomeAssistant, options: Mapping[str, Any]) -> None:

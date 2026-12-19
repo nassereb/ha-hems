@@ -1,13 +1,8 @@
-"""Expose household enable choices and per-battery control scopes as HA switches.
-
-Routes actions through the manager's permission checks. Household choices persist;
-advanced per-battery control scopes are armed only for the current session.
-"""
+"""Expose the three household control switches in Home Assistant."""
 
 from typing import Any
 
 from homeassistant.components.switch import SwitchEntity
-from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
@@ -17,7 +12,6 @@ from . import HemsConfigEntry
 from .const import AUTOMATIC_MANAGEMENT, CAPACITY_PROTECTION, DOMAIN
 from .coordinator import HemsCoordinator
 from .control.executor import async_require_admin
-from .control.permissions import Control
 
 
 async def async_setup_entry(
@@ -29,11 +23,6 @@ async def async_setup_entry(
             *(
                 HouseholdSwitch(entry, key)
                 for key in (AUTOMATIC_MANAGEMENT, CAPACITY_PROTECTION)
-            ),
-            *(
-                NativeControlSwitch(entry, key, label, scope)
-                for key, label in entry.runtime_data.telemetry.marstek.names.items()
-                for scope in Control
             ),
         ]
     )
@@ -118,56 +107,4 @@ class OffPeakTopUpSwitch(CoordinatorEntity[HemsCoordinator], SwitchEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         self.coordinator.battery_control.set_top_up(False)
-        self.async_write_ha_state()
-
-
-_LABEL = {
-    Control.DISCHARGE: "Native discharge cap",
-    Control.CHARGE: "Native solar charge cap",
-    Control.MODE: "Native return to Self Consumption",
-    Control.RESERVE: "Native SOC reserve",
-    Control.CAPACITY: "Native capacity override",
-}
-
-
-class NativeControlSwitch(CoordinatorEntity[HemsCoordinator], SwitchEntity):
-    """Arm one approved control scope for one battery during the current session.
-
-    The manager checks commissioning evidence and current readbacks before arming.
-    """
-
-    _attr_has_entity_name = True
-    _attr_entity_category = EntityCategory.CONFIG
-
-    def __init__(self, entry: HemsConfigEntry, key: str, label: str, scope: Control) -> None:
-        super().__init__(entry.runtime_data)
-        self._key = key
-        self._scope = scope
-        self._attr_name = f"{label} {_LABEL[scope]}"
-        self._attr_unique_id = f"{entry.entry_id}_native_{key}_{scope}"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, entry.entry_id)}, name="HEMS", entry_type=DeviceEntryType.SERVICE
-        )
-
-    @property
-    def is_on(self) -> bool:
-        return self._scope in self.coordinator.battery_control.armed.get(self._key, ())
-
-    @property
-    def extra_state_attributes(self) -> dict[str, Any]:
-        proof = self.coordinator.battery_control.permissions.get(self._key)
-        return {
-            "commissioning_checks_complete": bool(proof and proof.allows(self._scope)),
-            "command_status": self.coordinator.battery_control.status.get(self._key, "disarmed"),
-            "last_confirmed_hems_command": self.coordinator.battery_control.last_confirmed.get(self._key),
-            "resets_on_restart": True,
-        }
-
-    async def async_turn_on(self, **kwargs: Any) -> None:
-        await async_require_admin(self.hass, self._context)
-        self.coordinator.battery_control.arm_native(self._key, self._scope)
-        self.async_write_ha_state()
-
-    async def async_turn_off(self, **kwargs: Any) -> None:
-        self.coordinator.battery_control.disarm(self._key, self._scope)
         self.async_write_ha_state()

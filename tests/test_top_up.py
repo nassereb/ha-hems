@@ -9,14 +9,13 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from ha_boundaries import home_assistant_boundaries
-from test_pipelines import NOW, UNIT, PROOF, assessment
+from test_pipelines import NOW, UNIT, assessment
 from hems.const import DEFAULT_TOP_UP_POWER_W, TOP_UP_POWER, TOP_UP_TARGET
 from hems.models.readings import MeterSnapshot, Reading
 from hems.settings import number_value, update_number
 from hems.planning.capacity import CapacityEngine, Risk
 from hems.models.battery import NativeRange, Setting, Strategy, WorkMode
 from hems.control.live import LiveControlPipeline
-from hems.control.permissions import Control
 from hems.planning.capacity import quarter_at
 
 with home_assistant_boundaries():
@@ -214,23 +213,24 @@ class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
             self.top_up._check_ac_limit('0')
 
     async def test_adapter_allows_matching_temporary_cap_and_restoration(self):
-        unit = replace(UNIT, key='0', max_charge_w=500)
+        unit = replace(UNIT, key='0', max_charge_w=500, capabilities=replace(
+            UNIT.capabilities, charge_w=NativeRange(0, 2500, 1)))
         self.telemetry.batteries = lambda now: (unit,)
         self.hass.states = SimpleNamespace(get=lambda entity: SimpleNamespace(
             state='off', attributes={}, last_reported=NOW))
         await self.adapter.write_top_up('0', CONTROLS, CONTROLS.charge_limit, 'set_value',
                                          charge_w=500, value=500)
         await self.adapter.write_top_up('0', CONTROLS, CONTROLS.charge_limit, 'set_value',
-                                         charge_w=500, value=800, restore_from=500)
+                                         charge_w=500, value=2500, restore_from=500)
         self.assertEqual(self.hass.services.async_call.await_count, 2)
         with self.assertRaises(HomeAssistantError):
             await self.adapter.write_top_up('0', CONTROLS, CONTROLS.charge_limit, 'set_value',
-                                             charge_w=500, value=800, restore_from=800)
+                                             charge_w=500, value=2500, restore_from=800)
 
     async def test_release_restores_original_limit_using_active_step_power(self):
         self.top_up._owned = '0'
         self.top_up._session_charge_w = 500
-        self.top_up.temporary_charge_limit = ('0', 1200, 500)
+        self.top_up.temporary_charge_limit = ('0', 2500, 500)
         self.top_up.configure(600)
         self.top_up._value = Mock(side_effect=lambda entity, now: '500' if entity == CONTROLS.charge_limit else 'off')
         self.top_up._wait = AsyncMock()
@@ -240,7 +240,7 @@ class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
             return NOW
         self.top_up._write = write
         await self.top_up._release('0', CONTROLS)
-        self.assertIn((CONTROLS.charge_limit, 'set_value', {'value': 1200, 'restore_from': 500}, 500), writes)
+        self.assertIn((CONTROLS.charge_limit, 'set_value', {'value': 2500, 'restore_from': 500}, 500), writes)
         self.assertIsNone(self.top_up.temporary_charge_limit)
         self.assertEqual(self.top_up.charge_w, 600)
         self.assertFalse(self.top_up.engaged)
@@ -1119,10 +1119,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.risk = risk
         self.grid_w = 3480
         self.report()
-        permissions = {key: replace(PROOF, site_discharge_w=2400,
-                                    owner_parallel_cap=True) for key in self.units}
-        self.pipeline = LiveControlPipeline(local_tz=self.now.tzinfo, options=lambda: {},
-                                            permissions=permissions)
+        self.pipeline = LiveControlPipeline(options=lambda: {}, battery_keys=self.units)
         self.telemetry.control_entity = lambda key, setting: (
             f'number.discharge_{key}' if setting == Setting.DISCHARGE_W else f'select.work_{key}')
         self.telemetry.control_readback = lambda key, setting, now: Reading(
@@ -1135,17 +1132,16 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         def live_frame(now):
             return self.pipeline.frame(now=now, capacity=self.current.capacity,
                 grid=self.current.grid, counter=Reading(1000, now), fleet=tuple(self.units.values()),
-                pv=None, executor=self.native)
+                executor=self.native)
 
         self.native = NativeExecutor(self.hass, 'recovery-test', self.top_up._adapter,
             live_frame, lambda frame: self.pipeline.candidate(frame, self.native,
                 top_up_engaged=self.top_up.engaged,
-                top_up_battery=self.top_up.owned_battery_key), Mock(), automatic_management=lambda: True)
-        for key, proof in permissions.items():
+                top_up_battery=self.top_up.owned_battery_key), Mock())
+        for key in self.units:
             if offline and key == blocked:
                 continue
-            self.native.arm(key, Control.DISCHARGE, proof)
-            self.native.arm(key, Control.CAPACITY, proof)
+            self.native.arm(key)
 
         def evaluate():
             self.pipeline.observe(live_frame(self.now), self.native, self.top_up)

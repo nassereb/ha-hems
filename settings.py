@@ -1,15 +1,16 @@
 """Define and validate household policy settings and their defaults.
 
-Used by configuration forms, number entities and planning. Policy values select
-desired behavior; permissions separately decide which native controls may run.
+Used by configuration forms, number entities and discharge planning.
 """
+
+from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from math import isfinite
 from typing import Any
 
-from .models.battery import EMERGENCY_SOC, SOLAR_SOC, UNIT_LIMIT_W
+from .models.battery import EMERGENCY_SOC, FLEET_LIMIT_W, UNIT_LIMIT_W
 from .const import (
     CAPACITY_TARGET, DEFAULT_CAPACITY_TARGET_W, DEFAULT_TOP_UP_POWER_W,
     MAX_TOP_UP_POWER_W, TOP_UP_POWER, DEFAULT_TOP_UP_TARGET_SOC, TOP_UP_TARGET,
@@ -40,7 +41,6 @@ class NumberSetting:
 
 POLICY_NUMBERS = {
     "peak_soc_reserve": NumberSetting(20, EMERGENCY_SOC, 100, "%"),
-    "solar_soc_target": NumberSetting(SOLAR_SOC, 10, SOLAR_SOC, "%"),
     "emergency_soc_reserve": NumberSetting(EMERGENCY_SOC, EMERGENCY_SOC, 100, "%"),
 }
 NUMBERS = {
@@ -51,26 +51,35 @@ NUMBERS = {
 }
 
 
-@dataclass(frozen=True, slots=True)
-class UnitCaps:
-    """Per-battery power allowances supplied to the planner for this policy."""
+DISCHARGE_LIMITS = "discharge_limits"
 
-    charge_w: int = UNIT_LIMIT_W
-    discharge_w: int = UNIT_LIMIT_W
+
+@dataclass(frozen=True, slots=True)
+class DischargeLimits:
+    """Default limits with any stricter installation settings retained on upgrade."""
+
+    site_w: int = FLEET_LIMIT_W
+    unit_w: Mapping[str, int] = field(default_factory=dict)
+    minimum_soc: Mapping[str, int] = field(default_factory=dict)
+
+    @classmethod
+    def from_options(cls, options: Mapping[str, Any]) -> DischargeLimits:
+        return cls(**options.get(DISCHARGE_LIMITS, {}))
+
+    def unit_limit(self, key: str) -> int:
+        return min(UNIT_LIMIT_W, self.site_w, self.unit_w.get(key, UNIT_LIMIT_W))
 
 
 @dataclass(frozen=True, slots=True)
 class BatteryPolicy:
-    """Household reserve, solar target and per-battery allocation limits.
+    """Household reserves for ordinary discharge and peak support.
 
     Validates option combinations, including the minimum charge retained for
     peak support relative to the ordinary household reserve.
     """
 
     peak_soc_reserve: int = 20
-    solar_soc_target: int = SOLAR_SOC
     emergency_soc_reserve: int = EMERGENCY_SOC
-    unit_caps: Mapping[str, UnitCaps] = field(default_factory=dict)
 
     @classmethod
     def from_options(cls, options: Mapping[str, Any]) -> BatteryPolicy:

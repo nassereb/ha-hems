@@ -1,11 +1,10 @@
-"""Home Assistant setup and options forms for sources, policy and approvals.
+"""Home Assistant setup and options forms for sources and policy.
 
-Validates meter/appliance bindings, selected batteries and commissioning evidence.
+Validates meter and appliance bindings and the selected batteries.
 Runtime control remains a separate choice made through HEMS entities.
 """
 
 from collections.abc import Mapping
-from dataclasses import asdict
 from typing import Any
 
 import probatio
@@ -21,7 +20,6 @@ from homeassistant.data_entry_flow import section
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.selector import (
-    BooleanSelector,
     DeviceSelector,
     DeviceSelectorConfig,
     EntitySelector,
@@ -51,7 +49,6 @@ from .telemetry.marstek import (
     discover_devices,
     has_battery_bindings,
 )
-from .control.permissions import CHECKS, NATIVE_PERMITS, NUMERICS, Permission
 from .settings import NUMBERS
 
 
@@ -105,7 +102,7 @@ class HemsConfigFlow(ConfigFlow, domain=DOMAIN):
     """Create or reconfigure the single HEMS integration and its meter bindings.
 
     Suggests discovered sources and validates explicit mappings, including renamed
-    entities; changing bindings clears saved control approvals and enable choices.
+    entities; changing bindings clears saved enable choices.
     """
 
     VERSION = 1
@@ -145,7 +142,6 @@ class HemsConfigFlow(ConfigFlow, domain=DOMAIN):
             if not errors:
                 options = dict(entry.options)
                 if user_input != entry.data:
-                    options.pop(NATIVE_PERMITS, None)
                     options[AUTOMATIC_MANAGEMENT] = False
                     options[OFF_PEAK_TOP_UP] = False
                 return self.async_update_reload_and_abort(entry, data=user_input, options=options)
@@ -227,16 +223,11 @@ def _valid_fleet(hass: HomeAssistant, devices: list[str]) -> bool:
 
 
 class HemsOptionsFlow(OptionsFlowWithReload):
-    """Edit battery/appliance selections, household policy and commissioning checks.
-
-    Stores configuration for the coordinator and permission layer. These forms
-    do not directly arm a native control session.
-    """
+    """Edit battery and appliance selections and the quarter-hour target."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         saved_fleet = tuple(self.config_entry.options.get(BATTERY_DEVICES, ()))
-        native_sections = {f"native_battery_{i}": key for i, key in enumerate(saved_fleet, 1)}
         if user_input is not None:
             target = user_input[CAPACITY_TARGET]
             try:
@@ -244,20 +235,7 @@ class HemsOptionsFlow(OptionsFlowWithReload):
             except ValueError:
                 errors[CAPACITY_TARGET] = "invalid_target"
             errors.update(self._validate_bindings(user_input))
-            permits = dict(self.config_entry.options.get(NATIVE_PERMITS, {}))
             submitted_fleet = tuple(user_input.get(BATTERY_DEVICES) or ())
-            if submitted_fleet != saved_fleet:
-                # Commissioning is bound to the reviewed physical inventory and slots.
-                permits = {}
-                if any(any(user_input.get(field, {}).values()) for field in native_sections):
-                    errors["base"] = "save_bindings_before_commissioning"
-            else:
-                for field, key in native_sections.items():
-                    if field in user_input:
-                        try:
-                            permits[key] = asdict(Permission.parse(user_input[field]))
-                        except TypeError, ValueError, AttributeError:
-                            errors["base"] = "invalid_native_commissioning"
             if not errors:
                 options = dict(self.config_entry.options)
                 options.pop(MEASURED_PV, None)
@@ -269,8 +247,7 @@ class HemsOptionsFlow(OptionsFlowWithReload):
                     data={
                         **options,
                         BATTERY_DEVICES: [],
-                        **{k: v for k, v in user_input.items() if k not in native_sections},
-                        NATIVE_PERMITS: permits,
+                        **user_input,
                     },
                 )
             current = user_input
@@ -297,35 +274,6 @@ class HemsOptionsFlow(OptionsFlowWithReload):
                     }
                 )
             )
-        native_editors = {}
-        for field, key in native_sections.items():
-            saved = dict(self.config_entry.options.get(NATIVE_PERMITS, {}).get(key, {}))
-            saved.update(current.get(field, {}))
-            native_editors[probatio.Optional(field)] = section(
-                probatio.Schema(
-                    {
-                        **{
-                            probatio.Required(name, default=saved.get(name, 0)): NumberSelector(
-                                NumberSelectorConfig(
-                                    min=0,
-                                    max=high,
-                                    step=1,
-                                    mode=NumberSelectorMode.BOX,
-                                    unit_of_measurement="%" if name == "floor_pct" else "W",
-                                )
-                            )
-                            for name, high in NUMERICS.items()
-                        },
-                        **{
-                            probatio.Required(
-                                name, default=saved.get(name, False)
-                            ): BooleanSelector()
-                            for name in CHECKS
-                        },
-                    }
-                ),
-                {"collapsed": True},
-            )
         schema = probatio.Schema(
             {
                 probatio.Required(
@@ -346,7 +294,6 @@ class HemsOptionsFlow(OptionsFlowWithReload):
                 probatio.Optional(LOAD_SOURCES): section(
                     probatio.Schema(load_editors), {"collapsed": True}
                 ),
-                **native_editors,
             }
         )
         return self.async_show_form(

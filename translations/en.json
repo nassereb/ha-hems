@@ -15,7 +15,7 @@
       },
       "reconfigure": {
         "title": "Change site meter sensors",
-        "description": "Select readings from the same home meter. Changing the meter stops automatic management and clears the old battery approvals.",
+        "description": "Select readings from the same home meter. Changing the meter turns off both battery controls.",
         "data": {
           "grid_power": "Signed grid power (positive import)",
           "import_energy": "Cumulative imported energy",
@@ -43,94 +43,13 @@
     "step": {
       "init": {
         "title": "Home energy settings",
-        "description": "Confirm the batteries and the quarter-hour target. Open Advanced only to change installer approvals. Battery numbers follow the saved order shown on Batteries. Saving never starts automatic management.",
+        "description": "Select your batteries and set the quarter-hour import target. Enable battery control using the HEMS switches after setup.",
         "data": {
           "capacity_target_w": "Quarter-hour import target (W)",
           "battery_devices": "Marstek batteries (all three)",
           "measured_pv": "Measured solar production power"
         },
         "sections": {
-          "native_battery_1": {
-            "name": "Advanced · battery 1 safety approval",
-            "description": "Confirm only verified facts for this battery and firmware. A zero value means not approved.",
-            "data": {
-              "owner_ordinary_cap": "Owner-approved discharge only (the last cap may remain during outages)",
-              "owner_capacity": "Owner-approved peak assistance down to the capacity protection minimum",
-              "owner_parallel_cap": "Owner-approved parallel discharge with cap and power checks",
-              "unit_discharge_w": "Approved battery discharge limit",
-              "site_discharge_w": "Approved combined discharge limit",
-              "unit_charge_w": "Approved battery solar charge limit",
-              "site_charge_w": "Approved combined solar charge limit",
-              "floor_pct": "Manufacturer-protected minimum battery level",
-              "electrical": "Installer approved the battery and site limits",
-              "safe_stop_and_loss": "Independent local stop and safe communication-loss behavior verified",
-              "single_writer": "No competing automatic controller",
-              "decoded_readback": "Applied setting verified after the temporary app echo",
-              "self_discharge": "Native meter and discharge limit verified in Self Consumption",
-              "zero_discharge": "0 W stops discharge under load",
-              "self_solar": "Native solar-only charging verified",
-              "zero_charge": "0 W stops charging",
-              "safe_return": "Idle return to Self Consumption verified with both caps at zero",
-              "native_discharge_soc": "Device-enforced discharge cutoff verified",
-              "native_charge_soc": "Device-enforced charge cutoff verified",
-              "capacity_verified": "Quarter-hour discharge assistance verified",
-              "shared_p1": "Safe coordination with the other batteries verified"
-            }
-          },
-          "native_battery_2": {
-            "name": "Advanced · battery 2 safety approval",
-            "description": "Confirm only verified facts for this battery and firmware. A zero value means not approved.",
-            "data": {
-              "owner_ordinary_cap": "Owner-approved discharge only (the last cap may remain during outages)",
-              "owner_capacity": "Owner-approved peak assistance down to the capacity protection minimum",
-              "owner_parallel_cap": "Owner-approved parallel discharge with cap and power checks",
-              "unit_discharge_w": "Approved battery discharge limit",
-              "site_discharge_w": "Approved combined discharge limit",
-              "unit_charge_w": "Approved battery solar charge limit",
-              "site_charge_w": "Approved combined solar charge limit",
-              "floor_pct": "Manufacturer-protected minimum battery level",
-              "electrical": "Installer approved the battery and site limits",
-              "safe_stop_and_loss": "Independent local stop and safe communication-loss behavior verified",
-              "single_writer": "No competing automatic controller",
-              "decoded_readback": "Applied setting verified after the temporary app echo",
-              "self_discharge": "Native meter and discharge limit verified in Self Consumption",
-              "zero_discharge": "0 W stops discharge under load",
-              "self_solar": "Native solar-only charging verified",
-              "zero_charge": "0 W stops charging",
-              "safe_return": "Idle return to Self Consumption verified with both caps at zero",
-              "native_discharge_soc": "Device-enforced discharge cutoff verified",
-              "native_charge_soc": "Device-enforced charge cutoff verified",
-              "capacity_verified": "Quarter-hour discharge assistance verified",
-              "shared_p1": "Safe coordination with the other batteries verified"
-            }
-          },
-          "native_battery_3": {
-            "name": "Advanced · battery 3 safety approval",
-            "description": "Confirm only verified facts for this battery and firmware. A zero value means not approved.",
-            "data": {
-              "owner_ordinary_cap": "Owner-approved discharge only (the last cap may remain during outages)",
-              "owner_capacity": "Owner-approved peak assistance down to the capacity protection minimum",
-              "owner_parallel_cap": "Owner-approved parallel discharge with cap and power checks",
-              "unit_discharge_w": "Approved battery discharge limit",
-              "site_discharge_w": "Approved combined discharge limit",
-              "unit_charge_w": "Approved battery solar charge limit",
-              "site_charge_w": "Approved combined solar charge limit",
-              "floor_pct": "Manufacturer-protected minimum battery level",
-              "electrical": "Installer approved the battery and site limits",
-              "safe_stop_and_loss": "Independent local stop and safe communication-loss behavior verified",
-              "single_writer": "No competing automatic controller",
-              "decoded_readback": "Applied setting verified after the temporary app echo",
-              "self_discharge": "Native meter and discharge limit verified in Self Consumption",
-              "zero_discharge": "0 W stops discharge under load",
-              "self_solar": "Native solar-only charging verified",
-              "zero_charge": "0 W stops charging",
-              "safe_return": "Idle return to Self Consumption verified with both caps at zero",
-              "native_discharge_soc": "Device-enforced discharge cutoff verified",
-              "native_charge_soc": "Device-enforced charge cutoff verified",
-              "capacity_verified": "Quarter-hour discharge assistance verified",
-              "shared_p1": "Safe coordination with the other batteries verified"
-            }
-          },
           "load_sources": {
             "name": "Appliance observations",
             "description": "Power sensors are monitor-only. Home Connect operation state does not enable washer control.",
@@ -146,8 +65,6 @@
     },
     "error": {
       "invalid_target": "Enter a target between 100 and 50,000 W.",
-      "invalid_native_commissioning": "Use whole-number verified limits and do not exceed the site allowance.",
-      "save_bindings_before_commissioning": "Save the changed fleet without commissioning checks first, then reopen options and commission the new bindings.",
       "invalid_fleet": "Select all three distinct Marstek Modbus devices with their required telemetry and native limits, or clear the selection.",
       "invalid_source": "Select a compatible source for this measurement, not a forecast or duplicate."
     }
@@ -189,7 +106,7 @@
         "name": "Last successful evaluation"
       },
       "verified_discharge": {
-        "name": "Verified discharge capacity"
+        "name": "Managed discharge limit"
       },
       "battery_strategy": {
         "name": "Battery strategy",
@@ -198,9 +115,7 @@
           "degraded": "Insufficient or conflicting measurements",
           "preserve": "Preserve charge",
           "self_consumption": "Native self consumption",
-          "solar": "Solar capture",
-          "grid_charge": "Bounded off-peak charging",
-          "grid_blocked": "Off-peak charging blocked",
+          "solar": "Native solar charging",
           "capacity": "Capacity protection",
           "inactive": "Inactive",
           "waiting": "Waiting",
@@ -272,9 +187,6 @@
       },
       "top_up_target_soc": {
         "name": "Off-peak top-up target charge"
-      },
-      "solar_soc_target": {
-        "name": "Solar charging SOC target"
       },
       "emergency_soc_reserve": {
         "name": "Capacity protection minimum charge"

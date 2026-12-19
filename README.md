@@ -1,8 +1,13 @@
 # HEMS - monitor energy and control batteries
 
-HEMS reads household energy measurements and can control approved Marstek battery
-settings. Enable **Automatic management** to allow battery discharge and peak
-protection after the configured checks pass. Off-peak top-up has its own switch.
+HEMS reads household energy measurements and can control Marstek battery
+settings. Enable **Automatic management** for load balancing. Enable **Capacity
+protection** to also reduce quarter-hour import peaks. Off-peak top-up has its own
+switch. Marstek handles solar charging directly in Self Consumption.
+
+Version **0.8.0** removes the Advanced battery safety approval forms and the
+per-battery control switches. See [Solar charging](#solar-charging) for what
+happens to existing battery settings on upgrade.
 
 **Battery strategy** shows the current real controller decision. **Battery
 management** explains what it is doing or waiting for. Measured battery power
@@ -50,10 +55,10 @@ to **10%**. Retired controls are removed automatically when HEMS loads.
 
 Release **0.7.19** adds 200 W of fleet-wide headroom for native self consumption,
 preferring batteries with higher charge levels while respecting unit and site
-limits. Capacity protection and solar charging retain their existing behavior.
+limits.
 
 Release **0.7.18** keeps automatic battery management enabled after external
-battery setting edits and temporary reading loss. Approved batteries are retried
+battery setting edits and temporary reading loss. Batteries are retried
 when they become available, and HEMS re-evaluates changed settings before issuing
 its next command. Unconfirmed commands still require reconciliation.
 
@@ -66,7 +71,7 @@ its unique ID ends in `_mode`. Update any dashboard or template references to it
 | --- | --- | --- |
 | Native self consumption | `self_consumption` | Allow battery support for household demand above the protected charge reserve. |
 | Preserve charge | `preserve` | Keep the peak reserve or wait for household demand. |
-| Solar capture | `solar` | Leave solar charging to the native battery controller, within approved limits. |
+| Solar capture | `solar` | Marstek handles solar charging in Self Consumption. |
 | Capacity protection | `capacity` | Plan battery support to reduce quarter-hour import. |
 | Off-peak top-up | `top_up` | The top-up controller has confirmed charging. |
 | Releasing top-up control | `releasing_top_up` | The top-up controller is handing back control. |
@@ -109,20 +114,19 @@ other eligible batteries.
 
 ### What HEMS tries to achieve
 
-Battery decisions balance peak protection, solar capture, household support,
-and keeping energy for later. All actions depend on enabled controls, usable
-readings, battery reserves, and power limits.
+HEMS balances peak protection, household support, and keeping energy for
+later. Marstek handles charging from solar surplus in Self Consumption. HEMS
+uses fresh battery and meter readings for its discharge decisions.
 
 ```mermaid
 flowchart TD
     HEMS["HEMS chooses how to use battery energy"]
     HEMS -->|Import peak needs support| Peak["Protect the quarter-hour target"]
-    HEMS -->|Solar surplus| Solar["Capture solar energy"]
     HEMS -->|Sustained household demand| Supply["Help supply the home"]
     HEMS -->|Energy should be kept| Preserve["Preserve charge"]
 ```
 
-Peak protection takes priority over ordinary household support and solar capture.
+Peak protection takes priority over ordinary household support.
 Off-peak top-up is a separate charging process, described below.
 
 Before a live plan exists, the sensor reports `waiting`; an active planner with
@@ -190,7 +194,7 @@ For example, during 12:00-12:15:
 
 You can briefly import more than 2,500 W and still finish below the target.
 HEMS forecasts the result as the quarter progresses. If the average is heading
-above the target, approved battery support can help bring it down.
+above the target, battery support can help bring it down.
 
 | Capacity risk | Plain meaning |
 | --- | --- |
@@ -203,16 +207,13 @@ above the target, approved battery support can help bring it down.
 
 A forecast is an estimate, not a guarantee that batteries can meet the target.
 
-## Control: make an approved battery change
+## Battery discharge control
 
-When **Automatic management** is enabled, HEMS arms eligible battery discharge
-control and peak protection where approved. It can allow batteries to support
-ordinary household demand or help reduce a forecast peak.
-
-**Armed** means HEMS currently has permission to use a control capability.
-**Commissioning checks** are the saved confirmations about supported battery
-behavior and installation limits. Selecting a battery alone does not grant
-permission to control it.
+**Automatic management** enables HEMS to adjust the discharge caps of configured
+batteries already in **Self Consumption**. Enable **Capacity protection** to
+also use eligible battery energy to reduce a forecast quarter-hour peak. HEMS
+checks fresh readings, the supported discharge range and the applicable reserve
+before each command.
 
 HEMS normally adjusts native battery limits. A limit of 500 W allows discharge
 up to 500 W; it does not force the battery to deliver exactly 500 W. The native
@@ -225,7 +226,7 @@ battery and sufficient site allowance, 600 W demand allows one battery up to
 800 W; 1,200 W demand allows 800 W from one and 600 W from another. The headroom
 is a fixed fleet-wide allowance. Native and configured unit limits, combined
 site limits and reserves still apply. No headroom is added when net demand is zero or negative, or to capacity
-protection or solar charging plans.
+protection.
 
 ```mermaid
 flowchart LR
@@ -241,8 +242,7 @@ and waits for fresh readback. An uncertain command requires reconciliation; it
 is not blindly retried or rolled back. While **Automatic management** is on,
 external battery setting changes keep HEMS enabled. HEMS reads the new settings
 and re-evaluates its plan, correcting managed limits as needed. Turn Automatic
-management off before taking manual control. Advanced per-battery controls used
-on their own still pause after an external setting change.
+management off before taking manual control.
 
 #### Example: a large appliance starts
 
@@ -268,23 +268,21 @@ If battery support is insufficient, HEMS may still exceed the target.
 | Positive household demand, battery above its reserve | Allow ordinary discharge, including small loads. |
 | Battery reaches its reserve, or no positive household demand | End ordinary discharge; use grid power as needed. |
 | Quarter-hour forecast exceeds the target | Request peak protection discharge. |
-| Measured solar surplus | Allow solar charging. |
+| Solar surplus | Marstek charges in Self Consumption using its native settings. |
 | Off-peak top-up enabled and eligible | Charge toward the configured top-up target if there is import headroom. |
 
 ## Everyday controls
 
 | Control | What it does |
 | --- | --- |
-| **Automatic management** | Enables approved automatic battery discharge control. Turning it off leaves the separate top-up feature alone. |
+| **Automatic management** | Enables automatic battery discharge control. Turning it off leaves the separate top-up feature alone. |
 | **Peak protection reserve** | Charge retained from ordinary consumption at all hours; default 20%. Peak protection may use this energy down to its separate minimum. |
-| **Capacity protection** | Allows armed, approved batteries to help limit quarter-hour import. Turning it off keeps monitoring running. |
+| **Capacity protection** | Allows managed batteries to help limit quarter-hour import. Turning it off keeps monitoring running. |
 | **Off-peak battery top-up** | Separately enables overnight/weekend charging, subject to its own checks. |
 | **Stop HEMS** | Disarms native controls and disables/releases HEMS top-up. Monitoring continues. |
 
-Advanced per-battery switches arm individual capabilities: discharge, solar
-charge limits, return to Self Consumption mode, reserve, and capacity protection.
-Automatic management does not automatically arm all of these capabilities.
-Enabling native controls requires a direct Home Assistant administrator action.
+Turning on a battery control requires a direct Home Assistant administrator
+action.
 
 **Automatic management and Off-peak battery top-up remember their on/off choices
 across Home Assistant restarts and integration reloads.** Both start off on first
@@ -295,12 +293,10 @@ power, and charge target. An interrupted native command still requires inspectio
 and acknowledgement before automatic management can resume.
 
 Turning a switch off cancels its pending resume. **Stop HEMS** saves both off.
-Changing the meter or battery fleet clears these saved choices. Advanced
-per-battery capability switches remain session-only. While Automatic management
-is on, HEMS retries approved batteries that were temporarily unavailable and
-waits for missing readings to return. Native mode and power checks still apply;
-an external edit does not grant additional control capabilities. Unconfirmed
-commands still require reconciliation before writes can resume.
+Changing the meter or battery fleet clears these saved choices. While Automatic
+management is on, HEMS retries batteries that were temporarily unavailable and
+waits for missing readings to return. Unconfirmed commands require reconciliation
+before writes can resume.
 
 Stopping HEMS relinquishes its authority. It is not a physical battery shutdown
 and does not promise to undo every previously confirmed native setting.
@@ -320,13 +316,13 @@ The existing fleet-wide 200 W cap headroom still applies; native controllers dec
 actual output. Small charge-level margins and command settling avoid repeated switching.
 
 **Capacity protection minimum charge** remains separate and defaults to **10%**.
-Peak protection can use the energy between 20% and 10% when needed and approved.
+Peak protection can use the energy between 20% and 10% when needed.
 Once peak support ends, ordinary use cannot continue below the 20% reserve.
 The reserve does not recharge itself after peak support consumes it.
 The minimum charge cannot be set above the peak reserve. On upgrade, an existing
 minimum above 20% is retained and becomes the initial peak reserve as well.
 
-Manufacturer floors, permissions, observed native cutoffs, and unit/site power
+Manufacturer floors, observed native cutoffs, and unit/site power
 limits still apply. The reserve is enforced by HEMS planning and discharge-stop
 commands; it is not automatically written as a matching battery cutoff register.
 It cannot guarantee an exact physical 20% floor during communication loss or
@@ -336,14 +332,28 @@ stay within the quarter-hour target. Appliance pausing is not implemented.
 Retired winter and threshold options and their switch/number entities are removed
 when the integration loads. The battery strategy attribute is now
 `peak_protection_reserve_pct`, replacing `winter_reserve_pct`; update any templates
-that used the old attribute. Top-up settings and battery approvals are retained.
+that used the old attribute.
+
+### Solar charging
+
+Leave the batteries in **Self Consumption** for native solar charging. Set each
+battery's **Maximum charging power** in Marstek to **2,500 W** where that is your
+intended native limit. HEMS leaves that setting and the native charge cutoff to
+Marstek during normal operation. Off-peak top-up can temporarily lower the charge
+limit and restore the previous value after handback.
+
+Version 0.8 removes the Advanced battery safety approval forms and per-battery
+switches on upgrade. HEMS carries forward previously saved numerical discharge
+limits and minimum charge levels. Existing on/off choices are retained. The
+upgrade leaves native battery settings as stored, so check the Marstek charge
+limit once if the old solar controller had lowered it.
 
 ### Optional off-peak top-up
 
 Top-up is a separate charging controller with its own switch and checks.
 HEMS sets policy and supervises; Marstek performs the charging and stopping.
 Ordinary household supply continues to use native Self Consumption with HEMS's
-approved discharge limits, rather than a replacement power-control loop.
+discharge limits.
 Its current rules are:
 
 - Weekdays: **22:00-07:00**; weekends: all day, using Home Assistant's local time.
@@ -395,9 +405,8 @@ this applies to any battery position and configured fleet size. The measured gri
 already includes their physical flows. HEMS uses fresh eligible AC readings for
 compensation and reserves site discharge allowance for excluded peers: their
 known cap (or 800 W when unknown), increased for any higher fresh measured
-discharge. Each responding battery still needs its own permissions, SOC reserve,
-native range and cutoff checks. Parallel approvals and the total installation
-limit still apply. Capacity status reports availability on the remaining eligible
+discharge. Each responding battery must meet its SOC reserve, native discharge range and
+cutoff checks. The combined installation limit still applies. Capacity status reports availability on the remaining eligible
 batteries. Top-up retains ownership and retries its own release independently;
 it cannot start another charge while any battery is discharging.
 
@@ -499,8 +508,7 @@ Start with these entities; the display language and any custom names may differ.
 **A strategy decision, a confirmed setting, and measured power are different things.**
 For example, a confirmed discharge cap without measured discharge means the
 setting was accepted, but the battery is not yet observed supplying that power.
-The **Verified discharge capacity** sensor describes the approved envelope for
-armed capabilities, not delivered power.
+The **Managed discharge limit** sensor shows the combined cap available to HEMS.
 
 ## Setup and updates
 
@@ -518,8 +526,7 @@ Marstek installation; this is not yet a general controller for other brands.
 
 In HEMS setup/options, select the meter entities and configure the battery, solar,
 and appliance inputs you have. Verify readings before enabling live control.
-Power settings and saved commissioning confirmations serve different purposes:
-a numerical target alone does not grant control permission.
+Use the household switches on the HEMS device when you want to enable control.
 
 ### Are entity IDs hardcoded?
 
@@ -577,10 +584,9 @@ does not require deleting its saved configuration or adding it again.
 
 | What you see | First thing to check |
 | --- | --- |
-| Monitoring only | Is automatic management enabled, and is any battery approved? |
+| Monitoring only | Is Automatic management enabled, and is a battery reporting in Self Consumption? |
 | Meter data stale / waiting | Are the selected meter sensors reporting, and has a usable quarter baseline formed? |
 | Waiting for Self Consumption | Is a battery in Manual or Trade mode? HEMS does not automatically take over those modes for ordinary discharge. |
-| Paused after a battery setting changed | Did a user or another controller change a native setting? Inspect before rearming. |
 | Check battery settings before restarting HEMS | A command is uncertain. Check native settings/readback, then acknowledge the affected battery. |
 | Peak support cap confirmed, no discharge measured | The cap is accepted; check actual battery power and native operating conditions. |
 | Top-up waiting | Check its time window, fleet state, control entities, and available import headroom. |
@@ -609,10 +615,9 @@ snapshot as authority to write.
 | [telemetry/collector.py](telemetry/collector.py) | `HemsTelemetry`: one collection entry point. |
 | [telemetry/meter.py](telemetry/meter.py), [telemetry/marstek.py](telemetry/marstek.py), [telemetry/loads.py](telemetry/loads.py) | Read and normalize the respective sources. |
 | [planning/capacity.py](planning/capacity.py) | `CapacityEngine`: import budget and forecast. |
-| [planning/live_battery.py](planning/live_battery.py) | `LiveBatteryPlanner`: live-specific battery rules. |
-| [planning/battery.py](planning/battery.py) | Shared battery reserve, demand, and allocation calculations. |
-| [control/manager.py](control/manager.py) | `BatteryControlManager`: operator actions, permission loading, and status. |
-| `control/permissions.py`, `control/safety.py` | Control permissions and safety gates. `live_stage()` selects one allowed native change. |
+| [planning/live_battery.py](planning/live_battery.py) | Battery reserves and discharge cap allocation. |
+| [control/manager.py](control/manager.py) | `BatteryControlManager`: operator actions and status. |
+| [control/safety.py](control/safety.py) | Checks fleet and battery limits before each discharge cap change. |
 | [control/executor.py](control/executor.py) | `NativeExecutor`: serialized writes and confirmation; `MarstekServiceAdapter`: HA service translation. |
 | [control/top_up.py](control/top_up.py) | `OffPeakTopUp`: separate charging ownership and recovery. |
 | [models/telemetry.py](models/telemetry.py), [models/state.py](models/state.py) | Input snapshot and published live results. Other `models/` files define shared data. |
@@ -629,7 +634,7 @@ From this directory, with Python 3.14 or newer:
 python -B -m unittest discover -s tests -v
 ```
 
-Tests cover the planners, appliance-independent battery decisions, reserves, permissions, manual overrides,
+Tests cover the planners, appliance-independent battery decisions, reserves, manual settings changes,
 restart reconciliation, Stop HEMS, telemetry normalization/freshness, coordinator
 wiring, and real control diagnostics. Home Assistant services, storage, and selected
 framework boundaries are stubbed; the tested policy, telemetry, manager, and
