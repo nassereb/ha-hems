@@ -10,6 +10,7 @@ from homeassistant.exceptions import HomeAssistantError
 
 from ..const import AUTOMATIC_MANAGEMENT, CAPACITY_PROTECTION, OFF_PEAK_TOP_UP
 from ..models.battery import IDLE_W, Strategy, WorkMode
+from ..planning.live_battery import TOP_UP_PENDING
 from ..settings import BatteryPolicy
 
 if TYPE_CHECKING:
@@ -180,6 +181,8 @@ class BatteryControlManager:
             return "Checking a new battery limit"
         if self._live.plan is None:
             return "Waiting for battery readings"
+        if TOP_UP_PENDING in self._live.plan.blocked:
+            return "Holding ordinary discharge until all batteries reach the top-up target"
         state = self._state()
         if state and self._live.plan.strategy is not Strategy.CAPACITY and any(
             b.mode is not WorkMode.SELF for b in state.fleet if b.mode is not None

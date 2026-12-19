@@ -1119,7 +1119,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.risk = risk
         self.grid_w = 3480
         self.report()
-        self.pipeline = LiveControlPipeline(options=lambda: {}, battery_keys=self.units)
+        self.pipeline = LiveControlPipeline(local_tz=self.now.tzinfo, options=lambda: {}, battery_keys=self.units)
         self.telemetry.control_entity = lambda key, setting: (
             f'number.discharge_{key}' if setting == Setting.DISCHARGE_W else f'select.work_{key}')
         self.telemetry.control_readback = lambda key, setting, now: Reading(

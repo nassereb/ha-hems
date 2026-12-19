@@ -9,6 +9,7 @@ from datetime import timedelta
 DOMAIN = "hems"
 RECONCILE_INTERVAL = timedelta(seconds=5)
 METER_MAX_AGE = timedelta(seconds=20)
+BATTERY_MAX_AGE = timedelta(seconds=25)
 CAPACITY_TARGET = "capacity_target_w"
 DEFAULT_CAPACITY_TARGET_W = 2_500
 TOP_UP_POWER = "top_up_charge_power_w"

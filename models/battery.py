@@ -10,7 +10,7 @@ from enum import StrEnum
 from math import isfinite
 
 from ..planning.capacity import Risk
-from ..const import METER_MAX_AGE
+from ..const import BATTERY_MAX_AGE, METER_MAX_AGE
 from .readings import Reading
 
 UNIT_LIMIT_W = 800
@@ -90,19 +90,21 @@ class Battery:
     discharge_cutoff: float | None = None
 
     @property
-    def discharge_ready(self) -> bool:
+    def discharge_cap_ready(self) -> bool:
         limit = self.capabilities.discharge_w
         return (
             self.mode is WorkMode.SELF
             and self.capabilities.self_mode
             and limit is not None
             and limit.accepts(0)
-            and self.soc is not None
-            and 0 <= self.soc <= 100
             and self.max_discharge_w is not None
             and isfinite(self.max_discharge_w)
             and self.max_discharge_w >= 0
         )
+
+    @property
+    def discharge_ready(self) -> bool:
+        return self.discharge_cap_ready and self.soc is not None and 0 <= self.soc <= 100
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -134,13 +136,13 @@ def capacity_fleet(s: FleetSnapshot) -> tuple[FleetSnapshot, float]:
         return max(
             cap if cap is not None and isfinite(cap) and cap >= 0 else UNIT_LIMIT_W,
             max(0, ac.value) if ac is not None and isfinite(ac.value)
-            and ac.is_fresh(s.now, timedelta(seconds=25)) else 0,
+            and ac.is_fresh(s.now, BATTERY_MAX_AGE) else 0,
         )
 
     for b in s.batteries:
         aligned = (
             b.ac is not None and isfinite(b.ac.value)
-            and b.ac.is_fresh(s.now, timedelta(seconds=25))
+            and b.ac.is_fresh(s.now, BATTERY_MAX_AGE)
             and s.grid is not None
             and s.grid.is_fresh(s.now, METER_MAX_AGE)
             and abs(b.ac.reported_at - s.grid.reported_at) <= timedelta(seconds=15)
@@ -175,7 +177,7 @@ def underlying_net_demand(s: FleetSnapshot) -> float | None:
     total = s.grid.value
     for battery in s.batteries:
         ac = battery.ac
-        if ac is None or not isfinite(ac.value) or not ac.is_fresh(s.now, timedelta(seconds=25)):
+        if ac is None or not isfinite(ac.value) or not ac.is_fresh(s.now, BATTERY_MAX_AGE):
             return None
         timestamps.append(ac.reported_at.astimezone(UTC))
         total += ac.value

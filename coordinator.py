@@ -65,7 +65,8 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
         )
         self.telemetry = HemsTelemetry(hass, entry.data, entry.options)
         self.live = LiveControlPipeline(
-            options=lambda: self.config_entry.options, battery_keys=self.telemetry.marstek.names,
+            options=lambda: self.config_entry.options, local_tz=local_tz,
+            battery_keys=self.telemetry.marstek.names,
         )
         adapter = MarstekServiceAdapter(hass, self.telemetry.marstek)
         self.native = NativeExecutor(

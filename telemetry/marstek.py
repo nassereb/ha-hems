@@ -16,15 +16,14 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
 from ..models.battery import Battery, Capabilities, NativeRange, WorkMode
-from ..const import POWER_UNITS
+from ..const import BATTERY_MAX_AGE, POWER_UNITS
 from ..models.readings import Reading, scaled_number
 
 MARSTEK = "marstek_modbus"
 BATTERY_DEVICES = "battery_devices"
 MEASURED_PV = "measured_pv"
-_BATTERY_AGE = timedelta(seconds=25)
 _PV_AGE = timedelta(seconds=75)
-TOP_UP_MAX_AGE = _BATTERY_AGE
+TOP_UP_MAX_AGE = BATTERY_MAX_AGE
 _TOP_UP_ROLES = {
     "rs485_control_mode": "switch",
     "set_charge_power": "number",
@@ -229,7 +228,7 @@ class MarstekTelemetry:
 
     def control_readback(self, device: str, setting: str, now: datetime) -> Reading | None:
         target = self.control_entity(device, setting)
-        state = fresh_state(self._hass, target, now, _BATTERY_AGE)
+        state = fresh_state(self._hass, target, now, BATTERY_MAX_AGE)
         value = _setting_value(state, setting)
         if state is None or value is None:
             return None
@@ -258,7 +257,7 @@ class MarstekTelemetry:
 
     def _battery(self, device: str, mapping: dict[str, str], now: datetime) -> Battery:
         def state(key: str) -> State | None:
-            return fresh_state(self._hass, mapping.get(key), now, _BATTERY_AGE)
+            return fresh_state(self._hass, mapping.get(key), now, BATTERY_MAX_AGE)
 
         link = state("modbus_connection")
         if "modbus_connection" in mapping and (link is None or link.state != "on"):

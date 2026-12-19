@@ -20,7 +20,7 @@ from ..const import (
     DEFAULT_TOP_UP_POWER_W, DEFAULT_TOP_UP_TARGET_SOC, MAX_TOP_UP_POWER_W,
     METER_MAX_AGE, TOP_UP_POWER, TOP_UP_TARGET,
 )
-from ..settings import NUMBERS
+from ..settings import NUMBERS, off_peak
 from ..telemetry.marstek import (
     TOP_UP_MAX_AGE, MarstekTelemetry, TopUpControls, fresh_state, top_up_soc_range,
 )
@@ -37,12 +37,6 @@ _WRITE_TIMEOUT = 15
 _READ_TIMEOUT = 35
 _RETRY_DELAYS = (30, 60, 120, 300)
 _LOGGER = logging.getLogger(__name__)
-
-
-def off_peak(now: datetime, local_tz: tzinfo) -> bool:
-    """Weekends and weekday nights, in the installation's local time."""
-    local = now.astimezone(local_tz)
-    return local.weekday() >= 5 or local.hour < 7 or local.hour >= 22
 
 
 @dataclass(frozen=True, slots=True)

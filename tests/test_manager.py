@@ -42,7 +42,7 @@ class BatteryControlManagerTests(unittest.IsolatedAsyncioTestCase):
         self.adapter.read.return_value = Reading(0, NOW)
         self.native = NativeExecutor(self.hass, 'test', self.adapter, lambda now: self.frame,
                                      lambda frame: None, Mock())
-        self.live = LiveControlPipeline(options=lambda: self.entry.options)
+        self.live = LiveControlPipeline(local_tz=NOW.tzinfo, options=lambda: self.entry.options)
         self.manager = BatteryControlManager(
             self.hass, self.entry, telemetry=self.telemetry, native=self.native,
             live=self.live, top_up=self.top_up,

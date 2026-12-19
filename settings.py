@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, tzinfo
 from math import isfinite
 from typing import Any
 
@@ -49,6 +50,12 @@ NUMBERS = {
     TOP_UP_TARGET: NumberSetting(DEFAULT_TOP_UP_TARGET_SOC, 10, 100, "%"),
     **POLICY_NUMBERS,
 }
+
+
+def off_peak(now: datetime, local_tz: tzinfo) -> bool:
+    """Weekends and weekday nights in the installation's local time."""
+    local = now.astimezone(local_tz)
+    return local.weekday() >= 5 or local.hour < 7 or local.hour >= 22
 
 
 DISCHARGE_LIMITS = "discharge_limits"

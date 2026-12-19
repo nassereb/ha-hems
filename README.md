@@ -5,6 +5,9 @@ settings. Enable **Automatic management** for load balancing. Enable **Capacity
 protection** to also reduce quarter-hour import peaks. Off-peak top-up has its own
 switch. Marstek handles solar charging directly in Self Consumption.
 
+Version **0.8.1** gives enabled off-peak top-up priority over ordinary discharge
+for the entire charging window, including between charging steps.
+
 Version **0.8.0** removes the Advanced battery safety approval forms and the
 per-battery control switches. See [Solar charging](#solar-charging) for what
 happens to existing battery settings on upgrade.
@@ -276,7 +279,7 @@ If battery support is insufficient, HEMS may still exceed the target.
 | Control | What it does |
 | --- | --- |
 | **Automatic management** | Enables automatic battery discharge control. Turning it off leaves the separate top-up feature alone. |
-| **Peak protection reserve** | Charge retained from ordinary consumption at all hours; default 20%. Peak protection may use this energy down to its separate minimum. |
+| **Peak protection reserve** | The normal floor for ordinary discharge, default 20%. Enabled off-peak top-up can raise this floor. Peak protection uses its separate minimum. |
 | **Capacity protection** | Allows managed batteries to help limit quarter-hour import. Turning it off keeps monitoring running. |
 | **Off-peak battery top-up** | Separately enables overnight/weekend charging, subject to its own checks. |
 | **Stop HEMS** | Disarms native controls and disables/releases HEMS top-up. Monitoring continues. |
@@ -305,20 +308,20 @@ and does not promise to undo every previously confirmed native setting.
 
 **SOC** means state of charge: how full a battery is. **Peak protection reserve**
 replaces Winter energy preservation, its five scheduled reserves, and the ordinary
-power threshold and buffer. The fixed reserve defaults to **20%**, all day and all
-seasons. Change it in **HEMS device > Configuration**.
+power threshold and buffer. The normal reserve defaults to **20%**. Change it in
+**HEMS device > Configuration**.
 
-After an overnight top-up to 50%, batteries can supply household demand, including
-small base loads, until they reach 20%. Ordinary consumption then uses the grid.
-Solar surplus can recharge batteries and make energy available again. There is no
-schedule, demand activation threshold, or forced discharge to reach a charge target.
+After the off-peak window ends, batteries topped up to 50% can supply household
+demand, including small base loads, until they reach the normal 20% reserve.
+Ordinary consumption then uses the grid. Solar surplus can recharge the batteries.
 The existing fleet-wide 200 W cap headroom still applies; native controllers decide
 actual output. Small charge-level margins and command settling avoid repeated switching.
 
 **Capacity protection minimum charge** remains separate and defaults to **10%**.
 Peak protection can use the energy between 20% and 10% when needed.
-Once peak support ends, ordinary use cannot continue below the 20% reserve.
-The reserve does not recharge itself after peak support consumes it.
+Once peak support ends, ordinary discharge returns to its applicable reserve.
+During enabled off-peak hours, top-up can recharge any battery that falls below
+its target when grid headroom allows.
 The minimum charge cannot be set above the peak reserve. On upgrade, an existing
 minimum above 20% is retained and becomes the initial peak reserve as well.
 
@@ -364,6 +367,14 @@ Its current rules are:
   command, rounded down to that battery's supported whole-percent range.
 - Requires the expected controls on all three batteries, an idle eligible fleet,
   reliable readings, and enough quarter-hour import headroom.
+
+While top-up is enabled and the off-peak window is open, HEMS stops ordinary
+discharge until every configured battery reports charge at or above the top-up
+target. The hold covers pauses between steps and waits for grid headroom. Once
+all batteries reach the target, ordinary discharge uses the higher of the normal
+reserve and the top-up target until the window ends. If a battery falls below the
+target again, the hold resumes. Capacity protection keeps its separate minimum
+and can still use eligible batteries to address a quarter-hour peak.
 
 A confirmed active step may continue for less than **5 seconds from the quarter
 boundary** while waiting for the first new-quarter energy evidence. The previous
@@ -615,9 +626,8 @@ snapshot as authority to write.
 | [telemetry/collector.py](telemetry/collector.py) | `HemsTelemetry`: one collection entry point. |
 | [telemetry/meter.py](telemetry/meter.py), [telemetry/marstek.py](telemetry/marstek.py), [telemetry/loads.py](telemetry/loads.py) | Read and normalize the respective sources. |
 | [planning/capacity.py](planning/capacity.py) | `CapacityEngine`: import budget and forecast. |
-| [planning/live_battery.py](planning/live_battery.py) | Battery reserves and discharge cap allocation. |
+| [planning/live_battery.py](planning/live_battery.py) | Battery reserves, discharge cap allocation, and selection of the next native command. |
 | [control/manager.py](control/manager.py) | `BatteryControlManager`: operator actions and status. |
-| [control/safety.py](control/safety.py) | Checks fleet and battery limits before each discharge cap change. |
 | [control/executor.py](control/executor.py) | `NativeExecutor`: serialized writes and confirmation; `MarstekServiceAdapter`: HA service translation. |
 | [control/top_up.py](control/top_up.py) | `OffPeakTopUp`: separate charging ownership and recovery. |
 | [models/telemetry.py](models/telemetry.py), [models/state.py](models/state.py) | Input snapshot and published live results. Other `models/` files define shared data. |

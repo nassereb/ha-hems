@@ -9,9 +9,8 @@ from test_pipelines import NOW, UNIT, FRAME
 from hems.models.battery import NativeRange, Strategy
 from hems.models.readings import Reading
 from hems.planning.capacity import Risk
-from hems.planning.live_battery import PEAK_RISK, plan_discharge
+from hems.planning.live_battery import PEAK_RISK, evaluate_discharge
 from hems.settings import BatteryPolicy, DischargeLimits, update_number
-from hems.control.safety import live_stage
 from hems.models.battery import Proposal, Setting
 
 
@@ -24,7 +23,8 @@ def fresh(frame, now):
 class BatteryPlannerTests(unittest.TestCase):
     def plan(self, frame, *, limits=DischargeLimits(), policy=BatteryPolicy(), managed=None):
         keys = {b.key for b in frame.batteries} if managed is None else managed
-        return plan_discharge(frame, keys, limits, policy, peak=frame.capacity_risk in PEAK_RISK)
+        plan, _ = evaluate_discharge(frame, keys, limits, policy, peak=frame.capacity_risk in PEAK_RISK)
+        return plan
 
     def test_unavoidable_peak_uses_available_battery_support(self):
         plan = self.plan(replace(FRAME, capacity_risk=Risk.UNAVOIDABLE))
@@ -71,18 +71,15 @@ class BatteryPlannerTests(unittest.TestCase):
         self.assertEqual({t.key: t.discharge_w for t in plan.targets},
                          {'low': 0, 'high': 800, 'other': 200})
         armed = {b.key for b in frame.batteries}
-        self.assertEqual(
-            live_stage(frame, plan.targets, DischargeLimits(), armed, set(),
-                       reserve=20, peak=False),
-            Proposal('low', Setting.DISCHARGE_W, 0))
-        # Only permit the replacement after the old cap and measured flow clear.
+        _, candidate = evaluate_discharge(frame, armed, DischargeLimits(), BatteryPolicy(), peak=False)
+        self.assertEqual(candidate, Proposal('low', Setting.DISCHARGE_W, 0))
+
+        # Wait for the old cap and measured flow to clear before enabling the next unit.
         frame = replace(frame, grid=Reading(800, frame.now), batteries=(
             replace(frame.batteries[0], max_discharge_w=0,
                     ac=Reading(0, frame.now)), *frame.batteries[1:]))
-        self.assertEqual(
-            live_stage(frame, plan.targets, DischargeLimits(), armed, set(),
-                       reserve=20, peak=False),
-            Proposal('high', Setting.DISCHARGE_W, 800))
+        _, candidate = evaluate_discharge(frame, armed, DischargeLimits(), BatteryPolicy(), peak=False)
+        self.assertEqual(candidate, Proposal('high', Setting.DISCHARGE_W, 800))
 
     def ordinary_plan(self, demand, *, limits=DischargeLimits(), batteries=None, managed=None):
         frame = replace(FRAME, capacity_risk=Risk.WITHIN_TARGET,
