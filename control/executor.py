@@ -7,7 +7,6 @@ confirm them and recover from interruptions.
 import asyncio
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -19,8 +18,8 @@ from ..models.battery import (
     DISCHARGE_STOP_TOLERANCE_W,
     IDLE_W,
     UNIT_LIMIT_W,
+    DischargeCommand,
     FleetSnapshot,
-    Proposal,
     Setting,
     WorkMode,
 )
@@ -40,7 +39,6 @@ _WRITE_TIMEOUT = 15
 _READ_TIMEOUT = 35
 _DRIVER_ECHO = timedelta(seconds=4)
 _DWELL = timedelta(seconds=30)
-type Candidate = tuple[Proposal, bool]  # The second value marks peak support.
 
 
 async def async_require_admin(hass: HomeAssistant, context: Context | None) -> None:
@@ -67,25 +65,22 @@ class MarstekServiceAdapter:
         self._hass = hass
         self._telemetry = telemetry
 
-    def target(self, p: Proposal) -> str | None:
-        if p.setting is not Setting.DISCHARGE_W:
-            return None
-        entity = self._telemetry.control_entity(p.battery, p.setting)
+    def discharge_entity(self, key: str) -> str | None:
+        entity = self._telemetry.control_entity(key, Setting.DISCHARGE_W)
         if entity and entity.startswith("number.") and self._hass.services.has_service("number", "set_value"):
             return entity
         return None
 
-    def read(self, p: Proposal, now: datetime):
-        return self._telemetry.control_readback(p.battery, p.setting, now)
+    def read_discharge(self, key: str, now: datetime):
+        return self._telemetry.discharge_readback(key, now)
 
-    async def write(self, p: Proposal, expected_entity: str, context: Context) -> None:
-        entity = self.target(p)
-        if entity is None or entity != expected_entity:
+    async def write_discharge(self, key: str, watts: int, entity: str, context: Context) -> None:
+        if not entity or self.discharge_entity(key) != entity:
             raise HomeAssistantError("Verified Marstek entity binding changed")
-        if type(p.value) is not int or not 0 <= p.value <= UNIT_LIMIT_W:
+        if type(watts) is not int or not 0 <= watts <= UNIT_LIMIT_W:
             raise HomeAssistantError("Unsupported native Marstek discharge cap")
         await self._hass.services.async_call(
-            "number", "set_value", {"entity_id": entity, "value": p.value},
+            "number", "set_value", {"entity_id": entity, "value": watts},
             blocking=True, context=context,
         )
 
@@ -207,16 +202,6 @@ class MarstekServiceAdapter:
         )
 
 
-@dataclass(frozen=True, slots=True)
-class Pending:
-    """A cap change queued against an observed device setting."""
-
-    proposal: Proposal
-    peak: bool
-    before: float
-    entity: str
-
-
 class NativeExecutor:
     """Confirm one discharge write at a time and replan from live readbacks."""
 
@@ -225,7 +210,7 @@ class NativeExecutor:
         hass: HomeAssistant,
         adapter: MarstekServiceAdapter,
         frame: Callable[[datetime], FleetSnapshot],
-        candidate: Callable[[FleetSnapshot], Candidate | None],
+        candidate: Callable[[FleetSnapshot], DischargeCommand | None],
         changed: Callable[[], None],
     ) -> None:
         self._hass = hass
@@ -235,8 +220,8 @@ class NativeExecutor:
         self._changed = changed
         self.armed: set[str] = set()
         self.owned_capacity: set[str] = set()
-        self.last_confirmed: dict[str, dict] = {}
-        self._pending: Pending | None = None
+        self.last_confirmed_w: dict[str, int] = {}
+        self.discharge_request: DischargeCommand | None = None
         self._task: asyncio.Task | None = None
         # A reload can leave a recent driver echo from the previous executor.
         self._read_after = dt_util.utcnow() + _DRIVER_ECHO
@@ -256,10 +241,6 @@ class NativeExecutor:
     def busy(self) -> bool:
         return self._task is not None or self.waiting_for_readbacks
 
-    @property
-    def discharge_request(self) -> Proposal | None:
-        return self._pending.proposal if self._pending else None
-
     def arm(self, key: str) -> None:
         if self._closed or self._task is not None:
             raise HomeAssistantError("Battery control is busy")
@@ -271,7 +252,7 @@ class NativeExecutor:
             raise HomeAssistantError("Unit must already be in native Self Consumption")
         if not unit.discharge_ready:
             raise HomeAssistantError("Fresh SOC and a native discharge setting supporting 0 W are required")
-        if self._adapter.target(Proposal(key, Setting.DISCHARGE_W, None)) is None:
+        if self._adapter.discharge_entity(key) is None:
             raise HomeAssistantError("Native Marstek discharge setting or HA service is unavailable")
         self.armed.add(key)
         self._changed()
@@ -283,87 +264,85 @@ class NativeExecutor:
 
     def observed_change(self, change: NativeSettingChange, context: Context) -> bool:
         """Attribute Home Assistant events to the write in flight for diagnostics."""
-        p = self.discharge_request
+        command = self.discharge_request
         return (
-            p is not None
+            command is not None
             and self._context is not None
-            and p.battery == change.battery
-            and p.setting == change.setting
-            and p.value == change.current
+            and command.battery == change.battery
+            and change.setting == Setting.DISCHARGE_W
+            and command.watts == change.current
             and (context.id == self._context.id or context.parent_id == self._context.id)
         )
 
-    def observe(self, s: FleetSnapshot) -> None:
+    def prepare(self, s: FleetSnapshot) -> bool:
+        """Refresh peak ownership before deciding whether to queue a write."""
         if self._closed or self.busy or not self.active:
-            return
+            return False
         for b in s.batteries:
             if (
                 b.key in self.owned_capacity
                 and b.max_discharge_w is not None
-                and b.max_discharge_w != self.last_confirmed[b.key]["value"]
+                and b.max_discharge_w != self.last_confirmed_w[b.key]
             ):
                 self.owned_capacity.discard(b.key)
-        if (candidate := self._candidate(s)) is None:
+        return True
+
+    def schedule(self, s: FleetSnapshot, command: DischargeCommand) -> None:
+        if s.now < self._settle_until and command.watts != 0:
             return
-        p, peak = candidate
-        if s.now < self._settle_until and p.value != 0:
-            return
-        unit = next((b for b in s.batteries if b.key == p.battery), None)
-        target = self._adapter.target(p)
+        key = command.battery
+        unit = next((b for b in s.batteries if b.key == key), None)
+        entity = self._adapter.discharge_entity(key)
         if (
-            unit is None or p.battery not in self.armed or target is None
-            or p.value is None or unit.max_discharge_w is None or unit.max_discharge_w == p.value
+            unit is None or key not in self.armed or entity is None
+            or unit.max_discharge_w is None or unit.max_discharge_w == command.watts
         ):
             return
-        self._pending = Pending(p, peak, unit.max_discharge_w, target)
+        self.discharge_request = command
         self._task = self._hass.async_create_background_task(
-            self._execute(self._pending), "HEMS native Marstek command"
+            self._execute(command, unit.max_discharge_w, entity), "HEMS native Marstek command"
         )
 
-    async def _execute(self, pending: Pending) -> None:
-        p = pending.proposal
-        key = p.battery
+    async def _execute(self, command: DischargeCommand, before: float, entity: str) -> None:
+        key, watts = command.battery, command.watts
         attempted = False
         try:
             now = dt_util.utcnow()
             s = self._frame(now)
             unit = next((b for b in s.batteries if b.key == key), None)
-            old = self._adapter.read(p, now)
+            old = self._adapter.read_discharge(key, now)
             if (
                 self._closed or self._hass.is_stopping or key not in self.armed
                 or unit is None or unit.ac is None or unit.ac.reported_at <= self._read_after
-                or old is None or old.reported_at <= self._read_after or old.value != pending.before
-                or self._candidate(s) != (p, pending.peak)
+                or old is None or old.reported_at <= self._read_after or old.value != before
+                or self._candidate(s) != command
             ):
                 return
 
             attempted = True
             self._context = Context()
             async with asyncio.timeout(_WRITE_TIMEOUT):
-                await self._adapter.write(p, pending.entity, self._context)
+                await self._adapter.write_discharge(key, watts, entity, self._context)
             after = dt_util.utcnow() + _DRIVER_ECHO
             async with asyncio.timeout(_READ_TIMEOUT):
                 while True:
                     now = dt_util.utcnow()
                     unit = next((b for b in self._frame(now).batteries if b.key == key), None)
-                    read = self._adapter.read(p, now)
+                    read = self._adapter.read_discharge(key, now)
                     if (
                         unit is None or unit.ac is None or unit.mode is not WorkMode.SELF
-                        or read is None or self._adapter.target(p) != pending.entity
+                        or read is None or self._adapter.discharge_entity(key) != entity
                     ):
                         raise HomeAssistantError("Native readback lost or control changed")
                     if read.reported_at > after and unit.ac.reported_at > after:
-                        if read.value != p.value:
+                        if read.value != watts:
                             raise HomeAssistantError("Settled device readback disagrees")
-                        if unit.max_discharge_w == p.value and unit.ac.value <= p.value + DISCHARGE_STOP_TOLERANCE_W:
+                        if unit.max_discharge_w == watts and unit.ac.value <= watts + DISCHARGE_STOP_TOLERANCE_W:
                             break
                     await asyncio.sleep(0.5)
 
-            self.last_confirmed[key] = {
-                "setting": p.setting, "previous": pending.before, "value": p.value,
-                "confirmed_at": now.isoformat(),
-            }
-            if key in self.armed and pending.peak and p.value > 0:
+            self.last_confirmed_w[key] = watts
+            if key in self.armed and command.peak and watts > 0:
                 self.owned_capacity.add(key)
             else:
                 self.owned_capacity.discard(key)
@@ -373,7 +352,7 @@ class NativeExecutor:
             _LOGGER.warning("Native Marstek limit unconfirmed (%s); waiting for fresh readings",
                             str(err) or type(err).__name__)
         finally:
-            self._pending = self._task = self._context = None
+            self.discharge_request = self._task = self._context = None
             if attempted:
                 self._settle_until = dt_util.utcnow() + _DWELL
                 self._changed()

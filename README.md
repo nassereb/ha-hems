@@ -5,6 +5,11 @@ settings. Enable **Automatic management** for load balancing. Enable **Capacity
 protection** to also reduce quarter-hour import peaks. Off-peak top-up has its own
 switch. Marstek handles solar charging directly in Self Consumption.
 
+Version **0.8.4** uses one discharge evaluation for the displayed plan and the
+scheduled command. The executor still verifies the command with fresh readings
+before writing to a battery. Discharge commands carry only the battery, requested
+watts, and whether the command is for peak protection.
+
 Version **0.8.3** simplifies top-up recovery and removes unused controller code.
 
 Version **0.8.2** removes the per-battery acknowledgement buttons. After a

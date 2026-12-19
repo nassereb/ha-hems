@@ -11,7 +11,7 @@ from hems.models.readings import Reading
 from hems.planning.capacity import Risk
 from hems.planning.live_battery import PEAK_RISK, evaluate_discharge
 from hems.settings import BatteryPolicy, DischargeLimits, update_number
-from hems.models.battery import Proposal, Setting
+from hems.models.battery import DischargeCommand
 
 
 def fresh(frame, now):
@@ -72,14 +72,14 @@ class BatteryPlannerTests(unittest.TestCase):
                          {'low': 0, 'high': 800, 'other': 200})
         armed = {b.key for b in frame.batteries}
         _, candidate = evaluate_discharge(frame, armed, DischargeLimits(), BatteryPolicy(), peak=False)
-        self.assertEqual(candidate, Proposal('low', Setting.DISCHARGE_W, 0))
+        self.assertEqual(candidate, DischargeCommand('low', 0))
 
         # Wait for the old cap and measured flow to clear before enabling the next unit.
         frame = replace(frame, grid=Reading(800, frame.now), batteries=(
             replace(frame.batteries[0], max_discharge_w=0,
                     ac=Reading(0, frame.now)), *frame.batteries[1:]))
         _, candidate = evaluate_discharge(frame, armed, DischargeLimits(), BatteryPolicy(), peak=False)
-        self.assertEqual(candidate, Proposal('high', Setting.DISCHARGE_W, 800))
+        self.assertEqual(candidate, DischargeCommand('high', 800))
 
     def ordinary_plan(self, demand, *, limits=DischargeLimits(), batteries=None, managed=None):
         frame = replace(FRAME, capacity_risk=Risk.WITHIN_TARGET,

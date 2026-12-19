@@ -15,7 +15,7 @@ from homeassistant.core import HomeAssistant, State
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
-from ..models.battery import Battery, Capabilities, NativeRange, WorkMode
+from ..models.battery import Battery, Capabilities, NativeRange, Setting, WorkMode
 from ..const import BATTERY_MAX_AGE, POWER_UNITS
 from ..models.readings import Reading, scaled_number
 
@@ -42,13 +42,7 @@ _ROLES = {
     **_TOP_UP_ROLES,
 }
 _REQUIRED = {"battery_soc", "ac_power", "user_work_mode", "max_charge_power", "max_discharge_power"}
-_SETTINGS = {
-    "user_work_mode",
-    "max_charge_power",
-    "max_discharge_power",
-    "charging_cutoff_capacity",
-    "discharging_cutoff_capacity",
-}
+_SETTINGS = frozenset(Setting)
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,13 +220,10 @@ class MarstekTelemetry:
         bound = self._roles.get(device, {}).get(setting)
         return bound if bound and roles(self._hass, device).get(setting) == bound else None
 
-    def control_readback(self, device: str, setting: str, now: datetime) -> Reading | None:
-        target = self.control_entity(device, setting)
-        state = fresh_state(self._hass, target, now, BATTERY_MAX_AGE)
-        value = _setting_value(state, setting)
-        if state is None or value is None:
-            return None
-        return Reading(value, state.last_reported)
+    def discharge_readback(self, device: str, now: datetime) -> Reading[float] | None:
+        entity = self.control_entity(device, Setting.DISCHARGE_W)
+        state = fresh_state(self._hass, entity, now, BATTERY_MAX_AGE)
+        return read_number(state, {"W": 1.0}, implicit_unit="W")
 
     def setting_change(
         self, entity_id: str, old: State | None, new: State | None

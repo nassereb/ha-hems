@@ -219,11 +219,9 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
         if self.data != data:
             self.async_set_updated_data(data)
 
-    def _live_frame(
-        self, now: datetime, *, capacity: CapacityAssessment | None = None
-    ) -> FleetSnapshot:
+    def _live_frame(self, now: datetime) -> FleetSnapshot:
         """Read fresh entities on every executor precheck, not the published snapshot."""
-        capacity = capacity if capacity is not None else self.data.capacity if self.data else None
+        capacity = self.data.capacity if self.data else None
         return self._prepare_live_frame(self.telemetry.read(now), capacity)
 
     def _prepare_live_frame(
@@ -237,5 +235,4 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
         )
 
     def _native_candidate(self, frame: FleetSnapshot):
-        return self.live.candidate(frame, self.native, top_up_engaged=self.top_up.engaged,
-                                   top_up_battery=self.top_up.owned_battery_key)
+        return self.live.candidate(frame, self.native, self.top_up)

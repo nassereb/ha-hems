@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, tzinfo
 from typing import TYPE_CHECKING, Any
 
 from ..const import CAPACITY_PROTECTION, METER_MAX_AGE, OFF_PEAK_TOP_UP, TOP_UP_TARGET
-from ..models.battery import Battery, BatteryPlan, Capabilities, FleetSnapshot, Proposal
+from ..models.battery import Battery, BatteryPlan, Capabilities, DischargeCommand, FleetSnapshot
 from ..models.readings import Reading
 from ..models.state import LiveControlResult
 from ..planning.capacity import CapacityAssessment, Risk, quarter_at
@@ -40,9 +40,10 @@ class LiveControlPipeline:
         limits = DischargeLimits.from_options(options)
         self.plan = None
         if executor.active and frame is not None:
-            frame, peak = self._planning_frame(frame, executor, top_up.owned_battery_key)
-            self.plan, _ = self._evaluate(frame, executor, options, limits, peak=peak)
-            executor.observe(frame)
+            can_schedule = executor.prepare(frame)
+            self.plan, candidate = self._evaluate(frame, executor, top_up, options, limits)
+            if can_schedule and candidate is not None:
+                executor.schedule(frame, candidate)
         return LiveControlResult(
             armed=executor.active,
             plan=self.plan if executor.active else None,
@@ -54,27 +55,26 @@ class LiveControlPipeline:
     def capacity_control_enabled(self, executor: NativeExecutor) -> bool:
         return bool(executor.active and self._options().get(CAPACITY_PROTECTION, True))
 
-    def _planning_frame(
-        self, frame: FleetSnapshot, executor: NativeExecutor, top_up_battery: str | None,
-    ) -> tuple[FleetSnapshot, bool]:
+    def _evaluate(
+        self, frame: FleetSnapshot, executor: NativeExecutor, top_up: OffPeakTopUp,
+        options: Mapping[str, Any], limits: DischargeLimits,
+    ) -> tuple[BatteryPlan, DischargeCommand | None]:
         peak = self.capacity_control_enabled(executor) and (
             frame.capacity_risk in PEAK_RISK or frame.peak_correction_w is not None
         )
+        top_up_battery = top_up.owned_battery_key
         if peak and top_up_battery is not None:
             frame = replace(frame, capacity_excluded=frame.capacity_excluded | {top_up_battery})
-        return frame, peak
-
-    def _evaluate(
-        self, frame: FleetSnapshot, executor: NativeExecutor,
-        options: Mapping[str, Any], limits: DischargeLimits, *, peak: bool,
-    ) -> tuple[BatteryPlan, Proposal | None]:
         target = None
         if options.get(OFF_PEAK_TOP_UP) is True and off_peak(frame.now, self._local_tz):
             target = number_value(options, TOP_UP_TARGET)
-        return evaluate_discharge(
+        plan, command = evaluate_discharge(
             frame, executor.armed, limits, BatteryPolicy.from_options(options),
             peak=peak, top_up_target=target, owned_capacity=executor.owned_capacity,
         )
+        if top_up.engaged and (not peak or top_up_battery is None):
+            return plan, None
+        return plan, command
 
     def frame(
         self,
@@ -118,17 +118,9 @@ class LiveControlPipeline:
         )
 
     def candidate(
-        self,
-        frame: FleetSnapshot,
-        executor: NativeExecutor,
-        *,
-        top_up_engaged: bool,
-        top_up_battery: str | None = None,
-    ) -> tuple[Proposal, bool] | None:
-        frame, peak = self._planning_frame(frame, executor, top_up_battery)
-        if top_up_engaged and (not peak or top_up_battery is None):
-            return None
+        self, frame: FleetSnapshot, executor: NativeExecutor, top_up: OffPeakTopUp,
+    ) -> DischargeCommand | None:
         options = self._options()
         limits = DischargeLimits.from_options(options)
-        _, proposal = self._evaluate(frame, executor, options, limits, peak=peak)
-        return (proposal, peak) if proposal is not None else None
+        _, candidate = self._evaluate(frame, executor, top_up, options, limits)
+        return candidate

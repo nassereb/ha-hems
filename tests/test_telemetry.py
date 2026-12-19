@@ -202,11 +202,11 @@ class TelemetryTests(unittest.TestCase):
     def test_refresh_collects_once_for_live_control(self):
         coordinator = self.coordinator()
         coordinator.native.armed = {'battery'}
-        coordinator.native.observe = Mock()
+        coordinator.native.prepare = Mock(return_value=False)
         with patch.object(coordinator.telemetry, 'read', wraps=coordinator.telemetry.read) as read:
             coordinator.refresh_snapshot()
         read.assert_called_once_with(NOW)
-        frame = coordinator.native.observe.call_args.args[0]
+        frame = coordinator.native.prepare.call_args.args[0]
         self.assertIs(frame.grid, coordinator.data.meter.power)
         self.assertEqual(frame.now, coordinator.data.evaluated_at)
 

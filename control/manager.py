@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
     from .. import HemsConfigEntry
-    from ..models.battery import Proposal
+    from ..models.battery import DischargeCommand
     from ..models.state import HemsState
     from ..telemetry.marstek import MarstekTelemetry
     from .executor import NativeExecutor
@@ -98,11 +98,11 @@ class BatteryControlManager:
         return BatteryPolicy.from_options(self._entry.options).peak_soc_reserve
 
     @property
-    def last_confirmed(self) -> Mapping[str, dict]:
-        return self._native.last_confirmed
+    def last_confirmed_w(self) -> Mapping[str, int]:
+        return self._native.last_confirmed_w
 
     @property
-    def discharge_request(self) -> Proposal | None:
+    def discharge_request(self) -> DischargeCommand | None:
         return self._native.discharge_request
 
     def set_discharge_preference(self, key: str, enabled: bool) -> None:

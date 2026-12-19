@@ -12,9 +12,8 @@ from ..models.battery import (
     UNIT_LIMIT_W,
     Battery,
     BatteryPlan,
+    DischargeCommand,
     FleetSnapshot,
-    Proposal,
-    Setting,
     Strategy,
     Target,
     capacity_fleet,
@@ -45,7 +44,7 @@ def evaluate_discharge(
     peak: bool,
     top_up_target: int | None = None,
     owned_capacity: Set[str] = frozenset(),
-) -> tuple[BatteryPlan, Proposal | None]:
+) -> tuple[BatteryPlan, DischargeCommand | None]:
     """Calculate allocations and the next write from the same fresh readings."""
     if not snapshot.batteries:
         return BatteryPlan(Strategy.NOT_CONFIGURED), None
@@ -62,7 +61,7 @@ def evaluate_discharge(
     ):
         # Closing a known cap needs no grid estimate or SOC reading.
         stop = next((
-            Proposal(b.key, Setting.DISCHARGE_W, 0)
+            DischargeCommand(b.key, 0)
             for b in fleet.batteries
             if b.key in managed and b.discharge_cap_ready and b.max_discharge_w > 0
             and b.ac is not None and b.ac.is_fresh(fleet.now, BATTERY_MAX_AGE)
@@ -146,7 +145,7 @@ def _allocate(
 def _next_cap(
     fleet: FleetSnapshot, targets: tuple[Target, ...], limits: DischargeLimits,
     managed: set[str], owned_capacity: Set[str], *, reserved: float, budget: float, peak: bool,
-) -> Proposal | None:
+) -> DischargeCommand | None:
     """Apply the remaining fleet budget and make reductions before increases."""
     fleet_by_key = {unit.key: unit for unit in fleet.batteries}
     # Unmanaged batteries' existing caps still consume the site allowance.
@@ -178,12 +177,12 @@ def _next_cap(
             requested = min(requested, current) if key in owned_capacity else 0
         watts = battery.capabilities.discharge_w.below(requested) or 0
         if watts < current and (watts == 0 or current - watts >= 100 or current > allowance or peak):
-            return Proposal(key, Setting.DISCHARGE_W, watts)
+            return DischargeCommand(key, watts, peak)
         if (
             watts > current
             and increase is None
             and fleet_ready_for_increase
             and (not current or watts - current >= 100 or peak)
         ):
-            increase = Proposal(key, Setting.DISCHARGE_W, watts)
+            increase = DischargeCommand(key, watts, peak)
     return increase

@@ -22,7 +22,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import HemsConfigEntry
-from .models.battery import Setting, Strategy, WorkMode
+from .models.battery import Strategy, WorkMode
 from .planning.capacity import CapacityAssessment, EnergySource, Risk
 from .const import DOMAIN
 from .coordinator import HemsCoordinator
@@ -327,7 +327,6 @@ class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
         result = []
         for b in c.data.fleet:
             pending = request is not None and request.battery == b.key
-            last = c.battery_control.last_confirmed.get(b.key, {})
             result.append(
                 {
                     "name": c.telemetry.marstek.names[b.key],
@@ -339,10 +338,8 @@ class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
                         WorkMode.TRADE: "Trade",
                     }.get(b.mode, "Not available"),
                     "reported_limit_w": None if pending else b.max_discharge_w,
-                    "requested_limit_w": request.value if pending else None,
-                    "last_confirmed_limit_w": last.get("value")
-                    if last.get("setting") == Setting.DISCHARGE_W
-                    else None,
+                    "requested_limit_w": request.watts if pending else None,
+                    "last_confirmed_limit_w": c.battery_control.last_confirmed_w.get(b.key),
                     "management": c.battery_control.unit_status(b.key),
                 }
             )

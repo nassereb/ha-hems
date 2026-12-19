@@ -1122,7 +1122,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.pipeline = LiveControlPipeline(local_tz=self.now.tzinfo, options=lambda: {}, battery_keys=self.units)
         self.telemetry.control_entity = lambda key, setting: (
             f'number.discharge_{key}' if setting == Setting.DISCHARGE_W else f'select.work_{key}')
-        self.telemetry.control_readback = lambda key, setting, now: Reading(
+        self.telemetry.discharge_readback = lambda key, now: Reading(
             float(self.states[f'number.discharge_{key}'].state),
             self.states[f'number.discharge_{key}'].last_reported)
         for key in self.units:
@@ -1135,9 +1135,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 executor=self.native)
 
         self.native = NativeExecutor(self.hass, self.top_up._adapter,
-            live_frame, lambda frame: self.pipeline.candidate(frame, self.native,
-                top_up_engaged=self.top_up.engaged,
-                top_up_battery=self.top_up.owned_battery_key), Mock())
+            live_frame, lambda frame: self.pipeline.candidate(frame, self.native, self.top_up), Mock())
         for key in self.units:
             if offline and key == blocked:
                 continue

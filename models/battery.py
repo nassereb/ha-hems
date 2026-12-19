@@ -193,7 +193,7 @@ class Target:
 
 
 class Setting(StrEnum):
-    """Semantic setting names used to bind proposals to native battery controls."""
+    """Semantic names for native Marstek settings."""
 
     CHARGE_W = "max_charge_power"
     DISCHARGE_W = "max_discharge_power"
@@ -203,12 +203,12 @@ class Setting(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
-class Proposal:
-    """One requested battery setting change, still subject to executor checks."""
+class DischargeCommand:
+    """One requested native discharge cap, subject to executor checks."""
 
     battery: str
-    setting: Setting
-    value: int | None
+    watts: int
+    peak: bool = False
 
 
 @dataclass(frozen=True, slots=True)

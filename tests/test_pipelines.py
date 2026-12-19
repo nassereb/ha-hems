@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 from hems.const import CAPACITY_PROTECTION, OFF_PEAK_TOP_UP, TOP_UP_TARGET
 from hems.models.battery import (
@@ -16,7 +17,7 @@ from hems.planning.live_battery import evaluate_discharge
 from hems.settings import BatteryPolicy, DischargeLimits
 from hems.planning.capacity import Risk
 from hems.control.live import LiveControlPipeline
-from hems.models.battery import Proposal, Setting
+from hems.models.battery import DischargeCommand
 from hems.models.state import LiveControlResult
 from hems.planning.capacity import CapacityAssessment, EnergyEvidence, EnergySource, quarter_at
 
@@ -69,25 +70,26 @@ def assessment(risk=Risk.AT_RISK, predicted=2800):
 
 
 def executor(armed=None):
-    obj = SimpleNamespace(armed=set(ARMED if armed is None else armed),
-                          owned_capacity=set())
-    # Match the real executor's dynamic active property.
     class Executor:
+        def __init__(self):
+            self.armed = set(ARMED if armed is None else armed)
+            self.owned_capacity = set()
+            self.scheduled = []
+
         @property
         def active(self):
             return bool(self.armed)
 
-        def observe(self, frame, **kwargs):
-            self.observed.append((frame, kwargs))
-            if self.on_observe:
-                self.on_observe(frame)
+        def prepare(self, frame):
+            return self.active
 
-    result = Executor()
-    result.__dict__.update(vars(obj), observed=[], on_observe=None)
-    return result
+        def schedule(self, frame, candidate):
+            self.scheduled.append(candidate)
+
+    return Executor()
 
 
-TOP_UP = SimpleNamespace(owned_battery_key=None)
+TOP_UP = SimpleNamespace(engaged=False, owned_battery_key=None)
 
 
 class LivePipelineTests(unittest.TestCase):
@@ -119,13 +121,13 @@ class LivePipelineTests(unittest.TestCase):
         result = self.pipeline.observe(frame, self.executor, TOP_UP)
         self.assertEqual(result.plan.strategy, Strategy.PRESERVE)
         self.assertTrue(all(t.discharge_w == 0 for t in result.plan.targets))
-        self.assertEqual(self.pipeline.candidate(frame, self.executor, top_up_engaged=False),
-                         (Proposal("battery", Setting.DISCHARGE_W, 0), False))
+        self.assertEqual(self.pipeline.candidate(frame, self.executor, TOP_UP),
+                         DischargeCommand("battery", 0))
         idle = self.top_up_frame(UNIT, low)
-        self.assertIsNone(self.pipeline.candidate(idle, self.executor, top_up_engaged=False))
+        self.assertIsNone(self.pipeline.candidate(idle, self.executor, TOP_UP))
         full = self.top_up_frame(UNIT, replace(low, soc=47))
-        self.assertEqual(self.pipeline.candidate(full, self.executor, top_up_engaged=False),
-                         (Proposal("battery", Setting.DISCHARGE_W, 800), False))
+        self.assertEqual(self.pipeline.candidate(full, self.executor, TOP_UP),
+                         DischargeCommand("battery", 800))
 
     def test_unavailable_battery_keeps_the_hold_without_preventing_a_stop(self):
         self.options.update({OFF_PEAK_TOP_UP: True, TOP_UP_TARGET: 47})
@@ -136,8 +138,8 @@ class LivePipelineTests(unittest.TestCase):
             with self.subTest(soc=soc):
                 frame = self.top_up_frame(replace(UNIT, soc=soc, max_discharge_w=500))
                 frame = replace(frame, grid=None, capacity_risk=Risk.STALE)
-                self.assertEqual(self.pipeline.candidate(frame, self.executor, top_up_engaged=False),
-                                 (Proposal("battery", Setting.DISCHARGE_W, 0), False))
+                self.assertEqual(self.pipeline.candidate(frame, self.executor, TOP_UP),
+                                 DischargeCommand("battery", 0))
 
     def test_top_up_floor_is_the_higher_of_the_two_settings(self):
         self.options.update({OFF_PEAK_TOP_UP: True, TOP_UP_TARGET: 47})
@@ -147,8 +149,8 @@ class LivePipelineTests(unittest.TestCase):
                 frame = self.top_up_frame(replace(UNIT, soc=floor, max_discharge_w=500))
                 result = self.pipeline.observe(frame, self.executor, TOP_UP)
                 self.assertEqual(result.plan.targets[0].reserve, floor)
-                self.assertEqual(self.pipeline.candidate(frame, self.executor, top_up_engaged=False),
-                                 (Proposal("battery", Setting.DISCHARGE_W, 0), False))
+                self.assertEqual(self.pipeline.candidate(frame, self.executor, TOP_UP),
+                                 DischargeCommand("battery", 0))
 
     def test_top_up_hold_follows_the_local_window_and_latest_settings(self):
         self.options.update({OFF_PEAK_TOP_UP: True, TOP_UP_TARGET: 47})
@@ -167,61 +169,62 @@ class LivePipelineTests(unittest.TestCase):
         ):
             with self.subTest(now=now):
                 frame = self.top_up_frame(unit, now=now)
-                candidate = self.pipeline.candidate(frame, self.executor, top_up_engaged=False)
+                candidate = self.pipeline.candidate(frame, self.executor, TOP_UP)
                 self.assertEqual(candidate is None, holds)
 
         frame = self.top_up_frame(unit)
-        self.assertIsNone(self.pipeline.candidate(frame, self.executor, top_up_engaged=False))
+        self.assertIsNone(self.pipeline.candidate(frame, self.executor, TOP_UP))
         self.options[TOP_UP_TARGET] = 35
-        self.assertIsNotNone(self.pipeline.candidate(frame, self.executor, top_up_engaged=False))
+        self.assertIsNotNone(self.pipeline.candidate(frame, self.executor, TOP_UP))
         self.options.update({OFF_PEAK_TOP_UP: False, TOP_UP_TARGET: 47})
-        self.assertIsNotNone(self.pipeline.candidate(frame, self.executor, top_up_engaged=False))
+        self.assertIsNotNone(self.pipeline.candidate(frame, self.executor, TOP_UP))
 
     def test_capacity_protection_can_discharge_below_the_top_up_target(self):
         self.options.update({OFF_PEAK_TOP_UP: True, TOP_UP_TARGET: 47})
         frame = self.top_up_frame(replace(UNIT, soc=16), risk=Risk.AT_RISK)
         result = self.pipeline.observe(frame, self.executor, TOP_UP)
         self.assertEqual(result.plan.strategy, Strategy.CAPACITY)
-        self.assertEqual(self.pipeline.candidate(frame, self.executor, top_up_engaged=False),
-                         (Proposal("battery", Setting.DISCHARGE_W, result.plan.targets[0].discharge_w), True))
+        self.assertEqual(self.pipeline.candidate(frame, self.executor, TOP_UP),
+                         DischargeCommand("battery", result.plan.targets[0].discharge_w, peak=True))
         self.assertGreater(result.plan.targets[0].discharge_w, 0)
         self.options[CAPACITY_PROTECTION] = False
-        self.assertIsNone(self.pipeline.candidate(frame, self.executor, top_up_engaged=False))
+        self.assertIsNone(self.pipeline.candidate(frame, self.executor, TOP_UP))
 
-    def test_live_peak_plan_is_available_during_executor_callback(self):
-        candidates = []
-        self.executor.on_observe = lambda frame: candidates.append(
-            self.pipeline.candidate(frame, self.executor, top_up_engaged=False)
-        )
+    def test_one_evaluation_provides_the_display_plan_and_the_queued_command(self):
         frame = self.frame()
-        result = self.pipeline.observe(frame, self.executor, TOP_UP)
+        with patch("hems.control.live.evaluate_discharge", wraps=evaluate_discharge) as evaluate:
+            result = self.pipeline.observe(frame, self.executor, TOP_UP)
+        evaluate.assert_called_once()
         self.assertTrue(result.armed)
         self.assertEqual(result.plan.strategy, Strategy.CAPACITY)
         self.assertGreater(result.plan.targets[0].discharge_w, 0)
-        self.assertEqual(candidates[0], (
-            Proposal("battery", Setting.DISCHARGE_W, result.plan.targets[0].discharge_w),
-            True,
-        ))
+        self.assertEqual(self.executor.scheduled, [
+            DischargeCommand("battery", result.plan.targets[0].discharge_w, peak=True),
+        ])
 
     def test_disabled_management_clears_plan_without_dispatch(self):
         self.pipeline.observe(self.frame(), self.executor, TOP_UP)
         self.executor.armed.clear()
-        self.executor.observed.clear()
+        self.executor.scheduled.clear()
         result = self.pipeline.observe(None, self.executor, TOP_UP)
         self.assertEqual(result, LiveControlResult())
-        self.assertEqual(self.executor.observed, [])
+        self.assertEqual(self.executor.scheduled, [])
 
     def test_top_up_without_a_known_owned_battery_blocks_dispatch(self):
         frame = self.frame()
-        self.assertIsNotNone(self.pipeline.candidate(frame, self.executor, top_up_engaged=False))
-        self.assertIsNone(self.pipeline.candidate(frame, self.executor, top_up_engaged=True))
+        self.assertIsNotNone(self.pipeline.candidate(frame, self.executor, TOP_UP))
+        engaged = SimpleNamespace(engaged=True, owned_battery_key=None)
+        self.assertIsNone(self.pipeline.candidate(frame, self.executor, engaged))
+        result = self.pipeline.observe(frame, self.executor, engaged)
+        self.assertEqual(result.plan.strategy, Strategy.CAPACITY)
+        self.assertEqual(self.executor.scheduled, [])
 
     def test_capacity_option_is_read_again_at_final_safety_gate(self):
         frame = self.frame()
         self.pipeline.observe(frame, self.executor, TOP_UP)
         self.options["capacity_protection"] = False
-        candidate = self.pipeline.candidate(frame, self.executor, top_up_engaged=False)
-        self.assertEqual(candidate, (Proposal("battery", Setting.DISCHARGE_W, 800), False))
+        candidate = self.pipeline.candidate(frame, self.executor, TOP_UP)
+        self.assertEqual(candidate, DischargeCommand("battery", 800))
         result = self.pipeline.observe(self.frame(), self.executor, TOP_UP)
         self.assertEqual(result.plan.strategy, Strategy.SELF_CONSUMPTION)
 
@@ -231,9 +234,8 @@ class LivePipelineTests(unittest.TestCase):
         frame = self.frame(fleet=(unit,))
         self.pipeline.observe(frame, self.executor, TOP_UP)
         self.options["capacity_protection"] = False
-        self.assertEqual(self.pipeline.candidate(frame, self.executor, top_up_engaged=False), (
-            Proposal("battery", Setting.DISCHARGE_W, 0), False,
-        ))
+        self.assertEqual(self.pipeline.candidate(frame, self.executor, TOP_UP),
+            DischargeCommand("battery", 0))
 
     def test_unreliable_meter_never_authorizes_peak_support(self):
         original = assessment()
@@ -250,7 +252,7 @@ class LivePipelineTests(unittest.TestCase):
                 frame = self.frame(**overrides)
                 self.pipeline.observe(frame, self.executor, TOP_UP)
                 self.assertIn(frame.capacity_risk, {Risk.STALE, Risk.WAITING})
-                self.assertIsNone(self.pipeline.candidate(frame, self.executor, top_up_engaged=False))
+                self.assertIsNone(self.pipeline.candidate(frame, self.executor, TOP_UP))
 
     def test_ordinary_discharge_uses_total_demand_while_forecast_is_within_target(self):
         # All 2,778 W of household demand is eligible, regardless of which appliances use it.
@@ -266,9 +268,8 @@ class LivePipelineTests(unittest.TestCase):
             self.assertEqual(result.plan.strategy, Strategy.SELF_CONSUMPTION)
         self.assertEqual(result.plan.net_demand_w, 2778)
         self.assertEqual(result.plan.strategy, Strategy.SELF_CONSUMPTION)
-        self.assertEqual(self.pipeline.candidate(frame, self.executor, top_up_engaged=False), (
-            Proposal("battery", Setting.DISCHARGE_W, 800), False,
-        ))
+        self.assertEqual(self.pipeline.candidate(frame, self.executor, TOP_UP),
+            DischargeCommand("battery", 800))
 
     def test_self_consumption_dispatches_and_keeps_fleet_headroom_at_zero_grid_import(self):
         keys = ('high', 'middle', 'low')
@@ -284,15 +285,15 @@ class LivePipelineTests(unittest.TestCase):
                 grid=Reading(demand - sum(b.ac.value for b in fleet), now), counter=Reading(1000, now),
                 fleet=tuple(replace(b, ac=Reading(b.ac.value, now)) for b in fleet))
             result = self.pipeline.observe(frame, self.executor, TOP_UP)
-            return result.plan, self.pipeline.candidate(frame, self.executor, top_up_engaged=False)
+            return result.plan, self.pipeline.candidate(frame, self.executor, TOP_UP)
 
         for seconds in (0, 10, 20):
             plan, candidate = observe(seconds, 1200, fleet)
         self.assertEqual([t.discharge_w for t in plan.targets], [800, 600, 0])
-        self.assertEqual(candidate, (Proposal('high', Setting.DISCHARGE_W, 800), False))
+        self.assertEqual(candidate, DischargeCommand('high', 800))
         fleet = (replace(fleet[0], max_discharge_w=800, ac=Reading(800, NOW)), *fleet[1:])
         plan, candidate = observe(30, 1200, fleet)
-        self.assertEqual(candidate, (Proposal('middle', Setting.DISCHARGE_W, 600), False))
+        self.assertEqual(candidate, DischargeCommand('middle', 600))
         fleet = (fleet[0], replace(fleet[1], max_discharge_w=600, ac=Reading(400, NOW)), fleet[2])
         plan, candidate = observe(40, 1200, fleet)
         self.assertEqual([t.discharge_w for t in plan.targets], [800, 600, 0])
@@ -301,7 +302,7 @@ class LivePipelineTests(unittest.TestCase):
                  replace(fleet[1], ac=Reading(0, NOW)), fleet[2])
         plan, candidate = observe(50, 600, fleet)
         self.assertEqual([t.discharge_w for t in plan.targets], [800, 0, 0])
-        self.assertEqual(candidate, (Proposal('middle', Setting.DISCHARGE_W, 0), False))
+        self.assertEqual(candidate, DischargeCommand('middle', 0))
 
     def test_peak_support_still_limits_parallel_caps_to_calculated_demand(self):
         first = replace(UNIT, max_discharge_w=800, ac=Reading(800, NOW))
@@ -310,7 +311,7 @@ class LivePipelineTests(unittest.TestCase):
         _, candidate = evaluate_discharge(
             frame, {'battery', 'second'}, DischargeLimits(), BatteryPolicy(), peak=True,
         )
-        self.assertEqual(candidate, Proposal('second', Setting.DISCHARGE_W, 400))
+        self.assertEqual(candidate, DischargeCommand('second', 400, peak=True))
 
     def test_ordinary_discharge_uses_fleet_headroom_and_manages_active_peers(self):
         first = replace(UNIT, max_discharge_w=800, ac=Reading(800, NOW))
@@ -320,7 +321,7 @@ class LivePipelineTests(unittest.TestCase):
         _, candidate = evaluate_discharge(
             frame, {'battery', 'second'}, DischargeLimits(), BatteryPolicy(), peak=False,
         )
-        self.assertEqual(candidate, Proposal('second', Setting.DISCHARGE_W, 600))
+        self.assertEqual(candidate, DischargeCommand('second', 600))
         _, candidate = evaluate_discharge(
             frame, {'second'}, DischargeLimits(), BatteryPolicy(), peak=False,
         )
@@ -333,8 +334,8 @@ class LivePipelineTests(unittest.TestCase):
         result = self.pipeline.observe(frame, self.executor, TOP_UP)
         self.assertEqual(result.plan.strategy, Strategy.SOLAR)
         self.assertIs(frame.batteries[0], unit)
-        self.assertEqual(self.pipeline.candidate(frame, self.executor, top_up_engaged=False),
-                         (Proposal("battery", Setting.DISCHARGE_W, 0), False))
+        self.assertEqual(self.pipeline.candidate(frame, self.executor, TOP_UP),
+                         DischargeCommand("battery", 0))
 
     def test_fixed_reserve_stops_ordinary_support_but_allows_peak_support(self):
         # Old settings must not prevent a 250 W base load using the overnight charge.
@@ -345,42 +346,39 @@ class LivePipelineTests(unittest.TestCase):
         frame = self.frame(grid=Reading(250, NOW), fleet=(unit,), capacity=within)
         result = self.pipeline.observe(frame, self.executor, TOP_UP)
         self.assertEqual(result.plan.reserve, 20)
-        self.assertEqual(self.pipeline.candidate(frame, self.executor, top_up_engaged=False), (
-            Proposal('battery', Setting.DISCHARGE_W, 450), False))
+        self.assertEqual(self.pipeline.candidate(frame, self.executor, TOP_UP), DischargeCommand('battery', 450))
         unit = replace(unit, soc=20, max_discharge_w=450, ac=Reading(250, NOW))
         frame = self.frame(grid=Reading(0, NOW), fleet=(unit,), capacity=within)
         result = self.pipeline.observe(frame, self.executor, TOP_UP)
         self.assertEqual(result.plan.strategy, Strategy.PRESERVE)
-        self.assertEqual(self.pipeline.candidate(frame, self.executor, top_up_engaged=False), (
-            Proposal('battery', Setting.DISCHARGE_W, 0), False))
+        self.assertEqual(self.pipeline.candidate(frame, self.executor, TOP_UP), DischargeCommand('battery', 0))
         unit = replace(unit, max_discharge_w=0, ac=Reading(0, NOW))
         frame = self.frame(grid=Reading(3000, NOW), fleet=(unit,))
         result = self.pipeline.observe(frame, self.executor, TOP_UP)
         self.assertEqual(result.plan.strategy, Strategy.CAPACITY)
         self.assertEqual(result.plan.targets[0].reserve, 10)
-        self.assertEqual(self.pipeline.candidate(frame, self.executor, top_up_engaged=False), (
-            Proposal('battery', Setting.DISCHARGE_W, result.plan.targets[0].discharge_w), True))
+        self.assertEqual(self.pipeline.candidate(frame, self.executor, TOP_UP),
+                         DischargeCommand('battery', result.plan.targets[0].discharge_w, peak=True))
         self.assertGreater(result.plan.targets[0].discharge_w, 0)
         self.executor.owned_capacity.add('battery')
         unit = replace(unit, soc=15, max_discharge_w=500, ac=Reading(250, NOW))
         frame = self.frame(grid=Reading(0, NOW), fleet=(unit,), capacity=within)
         self.pipeline.observe(frame, self.executor, TOP_UP)
-        self.assertEqual(self.pipeline.candidate(frame, self.executor, top_up_engaged=False), (
-            Proposal('battery', Setting.DISCHARGE_W, 0), True))
+        self.assertEqual(self.pipeline.candidate(frame, self.executor, TOP_UP),
+                         DischargeCommand('battery', 0, peak=True))
 
         self.executor.owned_capacity.clear()
         frame = self.frame(grid=Reading(0, NOW), fleet=(unit,), capacity=within)
         result = self.pipeline.observe(frame, self.executor, TOP_UP)
         self.assertEqual(result.plan.strategy, Strategy.PRESERVE)
-        self.assertEqual(self.pipeline.candidate(frame, self.executor, top_up_engaged=False), (
-            Proposal('battery', Setting.DISCHARGE_W, 0), False))
+        self.assertEqual(self.pipeline.candidate(frame, self.executor, TOP_UP), DischargeCommand('battery', 0))
 
     def test_updated_reserve_is_checked_again_before_dispatch(self):
         frame = self.frame(grid=Reading(250, NOW), fleet=(replace(UNIT, soc=30),),
                            capacity=assessment(Risk.WITHIN_TARGET, predicted=1000))
         self.pipeline.observe(frame, self.executor, TOP_UP)
         self.options['peak_soc_reserve'] = 35
-        self.assertIsNone(self.pipeline.candidate(frame, self.executor, top_up_engaged=False))
+        self.assertIsNone(self.pipeline.candidate(frame, self.executor, TOP_UP))
 
     def test_peak_support_is_retained_within_target_only_when_owned(self):
         within = assessment(Risk.WITHIN_TARGET, predicted=2400)
@@ -389,10 +387,10 @@ class LivePipelineTests(unittest.TestCase):
         frame = self.frame(capacity=within)
         self.assertLess(frame.peak_correction_w, 0)
         self.pipeline.observe(frame, self.executor, TOP_UP)
-        self.assertIsNone(self.pipeline.candidate(frame, self.executor, top_up_engaged=False))
+        self.assertIsNone(self.pipeline.candidate(frame, self.executor, TOP_UP))
 
     def test_result_uses_authority_after_executor_disarms(self):
-        self.executor.on_observe = lambda frame: self.executor.armed.clear()
+        self.executor.schedule = Mock(side_effect=lambda frame, candidate: self.executor.armed.clear())
         result = self.pipeline.observe(self.frame(), self.executor, TOP_UP)
         self.assertFalse(result.armed)
         self.assertEqual(result.authorized_discharge_w, 0)
@@ -428,7 +426,7 @@ class LivePipelineTests(unittest.TestCase):
                             if failure == 'top_up_charging':
                                 fleet[bad] = replace(fleet[bad], ac=Reading(-800, NOW))
                         recovering = failure.startswith('top_up_')
-                        top_up = SimpleNamespace(owned_battery_key=bad if recovering else None)
+                        top_up = SimpleNamespace(engaged=recovering, owned_battery_key=bad if recovering else None)
                         capacity = replace(assessment(), predicted_final_w=None,
                                            required_reduction_w=2400)
                         received = {}
@@ -437,18 +435,15 @@ class LivePipelineTests(unittest.TestCase):
                                 grid=Reading(5000, NOW), counter=Reading(1000, NOW),
                                 fleet=tuple(fleet.values()), executor=native)
                             pipeline.observe(frame, native, top_up)
-                            candidate = pipeline.candidate(frame, native,
-                                top_up_engaged=recovering,
-                                top_up_battery=top_up.owned_battery_key)
+                            candidate = pipeline.candidate(frame, native, top_up)
                             if candidate is None:
                                 break
-                            proposal, peak = candidate
-                            self.assertTrue(peak)
-                            self.assertNotEqual(proposal.battery, bad)
-                            self.assertEqual(proposal.value, 400)
-                            received[proposal.battery] = proposal.value
-                            fleet[proposal.battery] = replace(fleet[proposal.battery],
-                                max_discharge_w=proposal.value, ac=Reading(proposal.value, NOW))
+                            self.assertTrue(candidate.peak)
+                            self.assertNotEqual(candidate.battery, bad)
+                            self.assertEqual(candidate.watts, 400)
+                            received[candidate.battery] = candidate.watts
+                            fleet[candidate.battery] = replace(fleet[candidate.battery],
+                                max_discharge_w=candidate.watts, ac=Reading(candidate.watts, NOW))
                         self.assertEqual(set(received), set(keys) - {bad})
                         self.assertLessEqual(sum(received.values()) + (800 if failure == 'offline' else 0),
                                              2400)
@@ -475,14 +470,13 @@ class LivePipelineTests(unittest.TestCase):
                 grid=Reading(5000, NOW), counter=Reading(1000, NOW),
                 fleet=tuple(fleet.values()), executor=native)
             pipeline.observe(frame, native, TOP_UP)
-            candidate = pipeline.candidate(frame, native, top_up_engaged=False)
+            candidate = pipeline.candidate(frame, native, TOP_UP)
             if candidate is None:
                 break
-            proposal, peak = candidate
-            self.assertTrue(peak)
-            received[proposal.battery] = proposal.value
-            fleet[proposal.battery] = replace(fleet[proposal.battery],
-                max_discharge_w=proposal.value, ac=Reading(proposal.value, NOW))
+            self.assertTrue(candidate.peak)
+            received[candidate.battery] = candidate.watts
+            fleet[candidate.battery] = replace(fleet[candidate.battery],
+                max_discharge_w=candidate.watts, ac=Reading(candidate.watts, NOW))
         self.assertEqual(received, {'small': 350, 'other': 150})
         self.assertEqual(sum(received.values()) + 800, 1300)
 
@@ -494,8 +488,8 @@ class LivePipelineTests(unittest.TestCase):
             grid=Reading(3000, NOW), counter=Reading(1000, NOW), fleet=(UNIT,),
             executor=self.executor)
         pipeline.observe(frame, self.executor, TOP_UP)
-        self.assertEqual(pipeline.candidate(frame, self.executor, top_up_engaged=False),
-                         (Proposal('battery', Setting.DISCHARGE_W, 500), True))
+        self.assertEqual(pipeline.candidate(frame, self.executor, TOP_UP),
+                         DischargeCommand('battery', 500, peak=True))
 
     def test_unaligned_battery_does_not_veto_fresh_capacity_peers(self):
         keys = ('old', 'fresh', 'other')
@@ -508,8 +502,8 @@ class LivePipelineTests(unittest.TestCase):
             grid=Reading(5000, NOW - timedelta(seconds=10)), counter=Reading(1000, NOW),
             fleet=fleet, executor=native)
         pipeline.observe(frame, native, TOP_UP)
-        self.assertEqual(pipeline.candidate(frame, native, top_up_engaged=False),
-                         (Proposal('fresh', Setting.DISCHARGE_W, 800), True))
+        self.assertEqual(pipeline.candidate(frame, native, TOP_UP),
+                         DischargeCommand('fresh', 800, peak=True))
 
 
 if __name__ == "__main__":

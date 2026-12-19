@@ -8,6 +8,8 @@ import unittest
 from unittest.mock import patch
 
 from ha_boundaries import home_assistant_boundaries
+from test_pipelines import UNIT
+from hems.models.battery import DischargeCommand
 from hems.models.state import LiveControlResult
 
 
@@ -60,6 +62,20 @@ def load_sensor():
 
 
 class SensorTests(unittest.TestCase):
+    def test_battery_management_keeps_requested_and_confirmed_limits_separate(self):
+        sensor = load_sensor()
+        description = next(d for d in sensor.SENSORS if d.key == 'battery_management')
+        manager = SimpleNamespace(discharge_request=DischargeCommand('battery', 0),
+                                  last_confirmed_w={'battery': 250}, unit_status=lambda key: 'Managed by HEMS',
+                                  capacity_status='Available')
+        coordinator = SimpleNamespace(battery_control=manager, data=SimpleNamespace(fleet=(UNIT,)),
+                                      telemetry=SimpleNamespace(marstek=SimpleNamespace(names={'battery': 'Battery'})))
+        entity = sensor.HemsSensor(SimpleNamespace(entry_id='office', runtime_data=coordinator), description)
+        battery = entity.extra_state_attributes['batteries'][0]
+        self.assertIsNone(battery['reported_limit_w'])
+        self.assertEqual(battery['requested_limit_w'], 0)
+        self.assertEqual(battery['last_confirmed_limit_w'], 250)
+
     def test_primary_strategy_uses_controller_including_top_up_and_inactive_states(self):
         sensor = load_sensor()
         description = next(d for d in sensor.SENSORS if d.key == 'battery_strategy')
