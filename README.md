@@ -13,6 +13,11 @@ The **Battery strategy** sensor is enabled by default. Its unique ID ends in
 Delete obsolete entities manually from Home Assistant's entity registry and update
 dashboards or automations that referenced them.
 
+Version **0.7.24** adds a fallback for batteries that reject direct RS485-off:
+select Standby, explicitly write Self Consumption (`anti_feed`) even if already
+selected, then retry RS485-off. Fresh device reports must confirm the handoff;
+HEMS never enters Manual, and failed fallback attempts retain ownership and retry.
+
 Version **0.7.23** lets a confirmed active top-up bridge up to five seconds of
 missing meter evidence at a quarter-hour boundary, subject to fresh grid power
 and demand headroom. New charges still require a usable capacity assessment.
@@ -389,10 +394,16 @@ HEMS can release an existing override when saved top-up is enabled, but does not
 guess the previous temporary power limit. When fresh readings show Self
 Consumption and stopped charging, release goes directly to RS485-off.
 Interrupted or unconfirmed charges still receive a standby stop before
-RS485-off; recovery can restore Self Consumption from an idle Manual mode left
-by an earlier handover. HEMS never selects Manual or modifies onboard schedules.
-Every release requires fresh RS485-off, Self Consumption and AC power readbacks
-after the stop's settling period. RS485-off alone cannot confirm a stop. If
+RS485-off. If a direct Off command fails or fresh device reports cannot confirm
+it, HEMS selects Standby, verifies idle AC power, explicitly writes Self
+Consumption even when already selected, verifies that write, and retries Off.
+This fallback requires fresh telemetry, the verified battery bindings, Standby,
+idle AC power and a zero discharge limit. Recovery can also restore Self
+Consumption from an idle Manual mode left by an earlier handover. HEMS never
+selects Manual or modifies onboard schedules.
+Every release requires fresh RS485-off, Self Consumption and idle AC readbacks
+after the stop's settling period. HA's immediate post-write state cannot confirm
+the handoff. RS485-off alone cannot confirm a stop. If
 charging resumes or any required reading cannot be verified, HEMS retains
 ownership, blocks the next top-up and retries recovery. These checks also apply
 while restoring the temporary charge limit.

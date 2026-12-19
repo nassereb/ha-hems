@@ -188,6 +188,9 @@ class MarstekServiceAdapter:
             now = dt_util.utcnow()
             unit = next((b for b in self._telemetry.batteries(now) if b.key == key), None)
             force = fresh_state(self._hass, controls.mode, now, TOP_UP_MAX_AGE)
+            mode = fresh_state(
+                self._hass, self._telemetry.control_entity(key, Setting.MODE), now, TOP_UP_MAX_AGE
+            )
             allowed_handover = (
                 entity == self._telemetry.control_entity(key, Setting.MODE)
                 and service == "select_option"
@@ -198,8 +201,10 @@ class MarstekServiceAdapter:
                 and unit.max_discharge_w == 0
                 and force is not None
                 and force.state == "standby"
-                # Recovery may leave Manual; entering it can start onboard schedules.
-                and unit.mode is WorkMode.MANUAL
+                # Some firmware needs an explicit same-mode write to release
+                # RS485. Recovery may also leave Manual, but must never enter it.
+                and unit.mode in {WorkMode.SELF, WorkMode.MANUAL}
+                and mode is not None and mode.state == unit.mode.value
                 and data == {"option": WorkMode.SELF.value}
             )
         allowed_limit = False

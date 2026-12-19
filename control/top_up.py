@@ -458,7 +458,7 @@ class OffPeakTopUp:
             return False
         if charging:
             return -self.charge_w <= unit.ac.value < -IDLE_W
-        return unit.mode is WorkMode.SELF and unit.ac.value >= -IDLE_W
+        return unit.mode is WorkMode.SELF and abs(unit.ac.value) <= IDLE_W
 
     def _check_ac_limit(self, key: str) -> None:
         unit = self._frame.battery(key) if self._frame else None
@@ -523,6 +523,21 @@ class OffPeakTopUp:
         await self._wait(lambda: self._confirmed(entity, mode.value, after))
         return after
 
+    async def _standby_for_release(self, key: str, controls: TopUpControls) -> None:
+        after = await self._write(key, controls, controls.mode, "select_option", option="standby")
+
+        def stopped() -> bool:
+            unit = self._frame.battery(key) if self._frame else None
+            return (
+                self._confirmed(controls.mode, "standby", after)
+                and unit is not None and unit.ac is not None
+                and unit.ac.reported_at > after
+                and unit.ac.is_fresh(dt_util.utcnow(), TOP_UP_MAX_AGE)
+                and abs(unit.ac.value) <= IDLE_W
+            )
+
+        await self._wait(stopped)
+
     async def _release(self, key: str, controls: TopUpControls) -> None:
         self.status = "Releasing RS485 control"
         self._changed()
@@ -537,18 +552,10 @@ class OffPeakTopUp:
         # an onboard charging schedule, even after Charge to SOC has stopped.
         if not stopped_in_self and self._value(controls.control, dt_util.utcnow()) != "off":
             try:
-                after = await self._write(
-                    key, controls, controls.mode, "select_option", option="standby"
-                )
-                await self._wait(
-                    lambda: self._confirmed(controls.mode, "standby", after)
-                    and self._power_confirmed(key, after, charging=False)
-                )
+                await self._standby_for_release(key, controls)
             except (HomeAssistantError, TimeoutError):
                 # Interrupted charges still get a direct stop if standby fails.
                 pass
-        after = await self._write(key, controls, controls.control, "turn_off")
-        after += _RELEASE_SETTLE
 
         def released() -> bool:
             return (
@@ -559,9 +566,18 @@ class OffPeakTopUp:
             )
 
         try:
-            await self._wait(
-                lambda: self._confirmed(controls.control, "off", after)
-            )
+            try:
+                after = await self._write(key, controls, controls.control, "turn_off")
+                after += _RELEASE_SETTLE
+                await self._wait(lambda: self._confirmed(controls.control, "off", after))
+            except (HomeAssistantError, TimeoutError):
+                # Some firmware rejects direct Off. Reassert Self Consumption
+                # explicitly, even when already selected; never enter Manual.
+                await self._standby_for_release(key, controls)
+                await self._set_handover_mode(key, controls, WorkMode.SELF)
+                after = await self._write(key, controls, controls.control, "turn_off")
+                after += _RELEASE_SETTLE
+                await self._wait(lambda: self._confirmed(controls.control, "off", after))
             # A failed handover may have left HEMS's intermediate Manual mode behind.
             unit = self._frame.battery(key) if self._frame else None
             if unit is not None and unit.mode is WorkMode.MANUAL:
