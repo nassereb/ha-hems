@@ -1,4 +1,4 @@
-"""Home Assistant setup and options forms for sources and policy.
+"""Home Assistant setup and options forms for data sources.
 
 Validates meter and appliance bindings and the selected batteries.
 Runtime control remains a separate choice made through HEMS entities.
@@ -24,15 +24,10 @@ from homeassistant.helpers.selector import (
     DeviceSelectorConfig,
     EntitySelector,
     EntitySelectorConfig,
-    NumberSelector,
-    NumberSelectorConfig,
-    NumberSelectorMode,
 )
 
 from .const import (
     AUTOMATIC_MANAGEMENT,
-    CAPACITY_TARGET,
-    DEFAULT_CAPACITY_TARGET_W,
     DOMAIN,
     GRID_POWER,
     IMPORT_ENERGY,
@@ -49,7 +44,6 @@ from .telemetry.marstek import (
     discover_devices,
     has_battery_bindings,
 )
-from .settings import NUMBERS
 
 
 def _meter_suggestions(hass: HomeAssistant) -> dict[str, str]:
@@ -223,18 +217,13 @@ def _valid_fleet(hass: HomeAssistant, devices: list[str]) -> bool:
 
 
 class HemsOptionsFlow(OptionsFlowWithReload):
-    """Edit battery and appliance selections and the quarter-hour target."""
+    """Edit battery, solar, and appliance selections."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         saved_fleet = tuple(self.config_entry.options.get(BATTERY_DEVICES, ()))
         if user_input is not None:
-            target = user_input[CAPACITY_TARGET]
-            try:
-                NUMBERS[CAPACITY_TARGET].validate(target)
-            except ValueError:
-                errors[CAPACITY_TARGET] = "invalid_target"
-            errors.update(self._validate_bindings(user_input))
+            errors = self._validate_bindings(user_input)
             submitted_fleet = tuple(user_input.get(BATTERY_DEVICES) or ())
             if not errors:
                 options = dict(self.config_entry.options)
@@ -246,8 +235,8 @@ class HemsOptionsFlow(OptionsFlowWithReload):
                     title="",
                     data={
                         **options,
-                        BATTERY_DEVICES: [],
-                        **user_input,
+                        BATTERY_DEVICES: list(submitted_fleet),
+                        **{key: user_input[key] for key in (MEASURED_PV, LOAD_SOURCES) if key in user_input},
                     },
                 )
             current = user_input
@@ -276,17 +265,6 @@ class HemsOptionsFlow(OptionsFlowWithReload):
             )
         schema = probatio.Schema(
             {
-                probatio.Required(
-                    CAPACITY_TARGET, default=DEFAULT_CAPACITY_TARGET_W
-                ): NumberSelector(
-                    NumberSelectorConfig(
-                        min=NUMBERS[CAPACITY_TARGET].low,
-                        max=NUMBERS[CAPACITY_TARGET].high,
-                        step=1,
-                        mode=NumberSelectorMode.BOX,
-                        unit_of_measurement="W",
-                    )
-                ),
                 probatio.Optional(BATTERY_DEVICES): _battery_selector(),
                 probatio.Optional(MEASURED_PV): EntitySelector(
                     EntitySelectorConfig(filter={"domain": "sensor", "device_class": "power"})

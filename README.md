@@ -184,8 +184,8 @@ so disable unwanted HEMS diagnostics there once.
 
 The **Quarter-hour import target** tells HEMS the average grid import you want
 to stay below during each fixed 15-minute period, such as 12:00-12:15. The
-default is **2,500 W**. This setting is used by live peak
-protection.
+default is **2,500 W**. Change it on the **HEMS device under Configuration**.
+Capacity protection and off-peak top-up use this target.
 
 For example, during 12:00-12:15:
 

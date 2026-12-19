@@ -43,9 +43,8 @@
     "step": {
       "init": {
         "title": "Home energy settings",
-        "description": "Select your batteries and set the quarter-hour import target. Enable battery control using the HEMS switches after setup.",
+        "description": "Select your batteries and optional solar and appliance sensors. Use the HEMS device settings for the import target and battery controls.",
         "data": {
-          "capacity_target_w": "Quarter-hour import target (W)",
           "battery_devices": "Marstek batteries (all three)",
           "measured_pv": "Measured solar production power"
         },
@@ -64,7 +63,6 @@
       }
     },
     "error": {
-      "invalid_target": "Enter a target between 100 and 50,000 W.",
       "invalid_fleet": "Select all three distinct Marstek Modbus devices with their required telemetry and native limits, or clear the selection.",
       "invalid_source": "Select a compatible source for this measurement, not a forecast or duplicate."
     }
