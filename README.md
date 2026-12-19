@@ -5,6 +5,8 @@ settings. Enable **Automatic management** for load balancing. Enable **Capacity
 protection** to also reduce quarter-hour import peaks. Off-peak top-up has its own
 switch. Marstek handles solar charging directly in Self Consumption.
 
+Version **0.8.3** simplifies top-up recovery and removes unused controller code.
+
 Version **0.8.2** removes the per-battery acknowledgement buttons. After a
 disconnect or interrupted discharge command, HEMS automatically reassesses
 control once fresh battery readings return.

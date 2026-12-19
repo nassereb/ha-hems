@@ -67,7 +67,6 @@ class Capabilities:
     self_mode: bool = False
     charge_w: NativeRange | None = None
     discharge_w: NativeRange | None = None
-    charge_soc: NativeRange | None = None
     discharge_soc: NativeRange | None = None
 
 

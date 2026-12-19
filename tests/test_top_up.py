@@ -129,7 +129,7 @@ class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
         self.top_up.configure(500, target_soc=15)  # Battery is already at 20%.
         await asyncio.wait_for(task, timeout=1)
         self.top_up._release.assert_awaited_once_with('0', CONTROLS)
-        self.assertFalse(self.top_up._blocked)
+        self.assertIsNone(self.top_up._retry_after)
 
     async def test_lowered_target_prevents_a_queued_step_from_starting(self):
         self.top_up._owned = '0'
@@ -493,7 +493,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.charging()
         self.grid_w = 2200  # Includes charging; adding the charge again would fail.
         quarter = quarter_at(self.now)
-        engine = CapacityEngine(target_w=2500, local_tz=self.now.tzinfo)
+        engine = CapacityEngine(target_w=2500)
         def meter(at, counter):
             return MeterSnapshot(Reading(self.grid_w, at), counter, None, None, None)
         def counter(at):
@@ -660,7 +660,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.failed_stops = 2  # Reject both direct Off and fallback Off.
         await self.finish_step(25)
         self.assertTrue(self.top_up.engaged)
-        self.assertTrue(self.top_up._blocked)
+        self.assertIsNotNone(self.top_up._retry_after)
         self.assertEqual(self.top_up._owned, '0')
         self.assertEqual(self.states[self.bindings['0'].control].state, 'on')
         self.assertEqual(self.states[self.bindings['0'].mode].state, 'standby')
@@ -669,7 +669,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.report(1)
         await asyncio.wait_for(self.top_up._task, 1)
         self.assertFalse(self.top_up.engaged)
-        self.assertFalse(self.top_up._blocked)
+        self.assertIsNone(self.top_up._retry_after)
         self.assertEqual(self.units['0'].mode, WorkMode.SELF)
         self.assertEqual(self.states[self.bindings['0'].control].state, 'off')
         self.assertEqual(self.units['0'].max_charge_w, 1200)
@@ -740,7 +740,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.finish_step(25)
         self.assertEqual(self.states[self.bindings['0'].control].state, 'off')
         self.assertTrue(self.top_up.engaged)
-        self.assertTrue(self.top_up._blocked)
+        self.assertIsNotNone(self.top_up._retry_after)
         self.assertEqual(self.top_up._owned, '0')
 
     async def test_release_recovers_an_interrupted_manual_handover(self):
@@ -789,7 +789,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(data.get('option') == WorkMode.MANUAL.value
                              for _, _, data in self.writes))
         self.assertFalse(self.top_up.engaged)
-        self.assertFalse(self.top_up._blocked)
+        self.assertIsNone(self.top_up._retry_after)
         self.assertIsNone(self.top_up.temporary_charge_limit)
         self.assertEqual(self.units['0'].max_charge_w, 1200)
         self.assertEqual(self.states[self.bindings['0'].control].state, 'off')
@@ -806,7 +806,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.finish_step(25)
         self.assertEqual(self.states[self.bindings['0'].control].state, 'on')
         self.assertTrue(self.top_up.engaged)
-        self.assertTrue(self.top_up._blocked)
+        self.assertIsNotNone(self.top_up._retry_after)
         self.assertEqual(self.top_up._owned, '0')
         self.assertEqual(self.top_up.temporary_charge_limit, ('0', 1200, 500))
         self.assertEqual(self.units['0'].max_charge_w, 500)
@@ -841,7 +841,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.finish_step(25)
         self.assertEqual(self.states[self.bindings['0'].control].state, 'off')
         self.assertTrue(self.top_up.engaged)
-        self.assertTrue(self.top_up._blocked)
+        self.assertIsNotNone(self.top_up._retry_after)
         self.assertEqual(self.top_up._owned, '0')
         self.assertEqual(self.units['0'].max_charge_w, 500)
         self.assertEqual(self.top_up.temporary_charge_limit, ('0', 1200, 500))
@@ -860,7 +860,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.finish_step(25)
         self.assertEqual(self.states[self.bindings['0'].control].state, 'off')
         self.assertTrue(self.top_up.engaged)
-        self.assertTrue(self.top_up._blocked)
+        self.assertIsNotNone(self.top_up._retry_after)
         self.assertEqual(self.units['0'].max_charge_w, 500)
 
     async def test_adapter_refuses_manual_even_with_handover_context(self):
@@ -879,7 +879,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.finish_step(25)
         self.assertEqual(self.states[self.bindings['0'].control].state, 'off')
         self.assertTrue(self.top_up.engaged)
-        self.assertTrue(self.top_up._blocked)
+        self.assertIsNotNone(self.top_up._retry_after)
         self.assertEqual(self.units['0'].max_charge_w, 500)
 
     async def test_enable_toggle_does_not_bypass_pending_release_backoff(self):
@@ -919,7 +919,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.units['0'].ac.value, -500)
         self.assertEqual(self.units['0'].mode, WorkMode.SELF)
         self.assertTrue(self.top_up.engaged)
-        self.assertTrue(self.top_up._blocked)
+        self.assertIsNotNone(self.top_up._retry_after)
         self.assertEqual(self.top_up._owned, '0')
         self.assertEqual(self.top_up.temporary_charge_limit, ('0', 1200, 500))
         self.assertEqual(self.units['0'].max_charge_w, 500)
@@ -947,7 +947,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.hass.services.async_call.side_effect = service
         await self.finish_step(25)
         self.assertTrue(self.top_up.engaged)
-        self.assertTrue(self.top_up._blocked)
+        self.assertIsNotNone(self.top_up._retry_after)
         self.assertEqual(self.top_up._owned, '0')
         self.assertIsNotNone(self.top_up.temporary_charge_limit)
 
@@ -962,7 +962,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.top_up = OffPeakTopUp(self.hass, self.telemetry,
                                    MarstekServiceAdapter(self.hass, self.telemetry),
                                    self.now.tzinfo, Mock())
-        self.top_up.enable(restoring=True)
+        self.top_up.enable()
         self.report()
         await asyncio.wait_for(self.top_up._task, 1)
         self.assertEqual(self.states[self.bindings['0'].control].state, 'off')
@@ -1004,7 +1004,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.report(2)
         await asyncio.wait_for(task, 1)
         self.assertFalse(self.top_up.engaged)
-        self.assertFalse(self.top_up._blocked)
+        self.assertIsNone(self.top_up._retry_after)
 
     async def test_watchdog_stops_a_battery_that_does_not_stop_at_native_target(self):
         await self.charging()
@@ -1012,7 +1012,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.finish_step(25)
         self.assertEqual(self.units['0'].ac.value, 0)
         self.assertFalse(self.top_up.engaged)
-        self.assertTrue(self.top_up._blocked)
+        self.assertIsNotNone(self.top_up._retry_after)
         self.assertIn('retrying', self.top_up.status)
 
     async def test_unconfirmed_target_never_falls_back_to_unbounded_force_charge(self):
@@ -1022,7 +1022,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.writes.clear()
         self.report(30)
         await asyncio.wait_for(self.top_up._task, 1)
-        self.assertTrue(self.top_up._blocked)
+        self.assertIsNotNone(self.top_up._retry_after)
         self.assertFalse(self.top_up.engaged)
         self.assertFalse(any(data.get('option') == 'charge' for _, _, data in self.writes))
         self.assertEqual(self.states[self.bindings['1'].control].state, 'off')
@@ -1068,7 +1068,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.report()
         await asyncio.wait_for(task, 1)
         self.assertFalse(self.top_up.engaged)
-        self.assertTrue(self.top_up._blocked)
+        self.assertIsNotNone(self.top_up._retry_after)
         self.assertFalse(any(data.get('entity_id') == self.bindings['0'].soc_target
                              for _, _, data in self.writes))
 
@@ -1115,7 +1115,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.report()
             await asyncio.wait_for(task, 1)
             self.assertTrue(self.top_up.engaged)
-            self.assertTrue(self.top_up._blocked)
+            self.assertIsNotNone(self.top_up._retry_after)
         self.risk = risk
         self.grid_w = 3480
         self.report()

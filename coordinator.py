@@ -61,7 +61,6 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
         local_tz = ZoneInfo(hass.config.time_zone)
         self._capacity = CapacityEngine(
             target_w=float(entry.options.get(CAPACITY_TARGET, DEFAULT_CAPACITY_TARGET_W)),
-            local_tz=local_tz,
         )
         self.telemetry = HemsTelemetry(hass, entry.data, entry.options)
         self.live = LiveControlPipeline(

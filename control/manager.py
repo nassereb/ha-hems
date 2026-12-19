@@ -87,7 +87,7 @@ class BatteryControlManager:
                 pass  # The next observation retries without bypassing arming checks.
         if self._resume_top_up:
             try:
-                self._top_up.enable(restoring=True)
+                self._top_up.enable()
             except HomeAssistantError as err:
                 self._top_up.status = f"Waiting to resume: {err}"
             else:
@@ -140,10 +140,6 @@ class BatteryControlManager:
     @property
     def capacity_control_enabled(self) -> bool:
         return self._live.capacity_control_enabled(self._native)
-
-    @property
-    def live_battery_strategy(self) -> Strategy | None:
-        return self._live.plan.strategy if self._native.active and self._live.plan else None
 
     @property
     def battery_strategy_state(self) -> str:

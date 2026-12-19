@@ -61,7 +61,7 @@ class ExistingPolicyTests(unittest.TestCase):
 def assessment(risk=Risk.AT_RISK, predicted=2800):
     return CapacityAssessment(
         quarter=quarter_at(NOW), target_w=2500, elapsed_s=300, remaining_s=600,
-        budget_wh=625, monthly_peak_w=None, risk=risk,
+        budget_wh=625, risk=risk,
         evidence=EnergyEvidence(200, 202, NOW, EnergySource.COUNTER),
         predicted_final_w=predicted, required_reduction_w=500,
         remaining_allowed_average_w=2000,

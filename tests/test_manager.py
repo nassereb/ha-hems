@@ -77,15 +77,17 @@ class BatteryControlManagerTests(unittest.IsolatedAsyncioTestCase):
     def test_on_preferences_resume_after_restart_without_writing_at_construction(self):
         self.manager.start_automatic()
         self.manager.set_top_up(True)
+        self.top_up.enable.reset_mock()
         self.restart()
         self.assertTrue(self.manager.automatic_enabled)
         self.assertTrue(self.manager.top_up_enabled)
         self.assertFalse(self.native.active)
         self.adapter.write.assert_not_called()
+        self.top_up.enable.assert_not_called()
         self.manager.resume_saved_controls()
         self.assertTrue(self.native.active)
         self.assertTrue(self.top_up.enabled)
-        self.top_up.enable.assert_called_with(restoring=True)
+        self.top_up.enable.assert_called_once_with()
 
     def test_off_preferences_stay_off_after_restart(self):
         self.manager.start_automatic()
@@ -370,9 +372,9 @@ class BatteryControlManagerTests(unittest.IsolatedAsyncioTestCase):
         self.state.fleet = (replace(self.state.fleet[0], ac=Reading(400, NOW)),)
         self.assertEqual(self.manager.battery_control_status,
                          'Batteries are helping limit quarter-hour import')
-        self.assertEqual(self.manager.live_battery_strategy, Strategy.CAPACITY)
+        self.assertEqual(self.manager.battery_strategy_state, Strategy.CAPACITY.value)
         self.manager.stop_automatic()
-        self.assertIsNone(self.manager.live_battery_strategy)
+        self.assertEqual(self.manager.battery_strategy_state, "inactive")
 
 
 if __name__ == '__main__':

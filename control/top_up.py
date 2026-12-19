@@ -125,12 +125,11 @@ class OffPeakTopUp:
         self._reports = asyncio.Event()
         self._task: asyncio.Task | None = None
         self._owned: str | None = None
-        self._blocked = False
         self._retry_after: datetime | None = None
         self._release_failures = 0
         self._recovery_alerted = False
         self.temporary_charge_limit: tuple[str, int, int] | None = None
-        self._mode_handover: tuple[str, WorkMode, Context] | None = None
+        self._mode_handover: tuple[str, Context] | None = None
         self._closed = False
         self._resume_after: datetime | None = None
         self.enabled = False
@@ -176,7 +175,7 @@ class OffPeakTopUp:
             return state.state
         return None
 
-    def enable(self, *, restoring: bool = False) -> None:
+    def enable(self) -> None:
         if self.enabled:
             return
         bindings = self._telemetry.top_up_controls()
@@ -213,10 +212,10 @@ class OffPeakTopUp:
         handover = self._mode_handover
         return (
             handover is not None
-            and (key, value) == handover[:2]
+            and key == handover[0] and value == WorkMode.SELF
             and (
-                context.id == handover[2].id
-                or context.parent_id == handover[2].id
+                context.id == handover[1].id
+                or context.parent_id == handover[1].id
                 or (context.user_id is None and context.parent_id is None)
             )
         )
@@ -257,7 +256,6 @@ class OffPeakTopUp:
                 self._recover(recovery), "HEMS reconcile top-up"
             )
             return
-        self._blocked = False
         self._retry_after = None
         if any(value != "off" for value in overrides.values()):
             self.status = "Waiting for RS485 readings"
@@ -495,7 +493,6 @@ class OffPeakTopUp:
         self._release_failures += 1
         delay = _RETRY_DELAYS[min(self._release_failures - 1, len(_RETRY_DELAYS) - 1)]
         self._retry_after = dt_util.utcnow() + timedelta(seconds=delay)
-        self._blocked = True
         self.status = f"Could not confirm charging stopped; retrying in {delay}s"
         _LOGGER.warning("Top-up release unconfirmed for %s (%s); retrying in %ss",
                         key, type(err).__name__, delay)
@@ -506,16 +503,16 @@ class OffPeakTopUp:
                                      "Check RS485 and battery settings. HEMS is retrying "
                                      "automatically and will not charge another battery meanwhile.")
 
-    async def _set_handover_mode(self, key: str, controls: TopUpControls, mode: WorkMode) -> datetime:
+    async def _restore_self_consumption(self, key: str, controls: TopUpControls) -> datetime:
         entity = self._telemetry.control_entity(key, "user_work_mode")
         if entity is None:
             raise HomeAssistantError("Verified Marstek work mode binding changed")
         context = Context()
-        self._mode_handover = key, mode, context
+        self._mode_handover = key, context
         after = await self._write(
-            key, controls, entity, "select_option", option=mode.value, handover_context=context
+            key, controls, entity, "select_option", option=WorkMode.SELF.value, handover_context=context
         )
-        await self._wait(lambda: self._confirmed(entity, mode.value, after))
+        await self._wait(lambda: self._confirmed(entity, WorkMode.SELF.value, after))
         return after
 
     async def _standby_for_release(self, key: str, controls: TopUpControls) -> None:
@@ -532,6 +529,11 @@ class OffPeakTopUp:
             )
 
         await self._wait(stopped)
+
+    async def _turn_rs485_off(self, key: str, controls: TopUpControls) -> datetime:
+        after = await self._write(key, controls, controls.control, "turn_off") + _RELEASE_SETTLE
+        await self._wait(lambda: self._confirmed(controls.control, "off", after))
+        return after
 
     async def _release(self, key: str, controls: TopUpControls) -> None:
         self.status = "Releasing RS485 control"
@@ -562,21 +564,17 @@ class OffPeakTopUp:
 
         try:
             try:
-                after = await self._write(key, controls, controls.control, "turn_off")
-                after += _RELEASE_SETTLE
-                await self._wait(lambda: self._confirmed(controls.control, "off", after))
+                after = await self._turn_rs485_off(key, controls)
             except (HomeAssistantError, TimeoutError):
                 # Some firmware rejects direct Off. Reassert Self Consumption
                 # explicitly, even when already selected; never enter Manual.
                 await self._standby_for_release(key, controls)
-                await self._set_handover_mode(key, controls, WorkMode.SELF)
-                after = await self._write(key, controls, controls.control, "turn_off")
-                after += _RELEASE_SETTLE
-                await self._wait(lambda: self._confirmed(controls.control, "off", after))
+                await self._restore_self_consumption(key, controls)
+                after = await self._turn_rs485_off(key, controls)
             # A failed handover may have left HEMS's intermediate Manual mode behind.
             unit = self._frame.battery(key) if self._frame else None
             if unit is not None and unit.mode is WorkMode.MANUAL:
-                after = max(after, await self._set_handover_mode(key, controls, WorkMode.SELF))
+                after = max(after, await self._restore_self_consumption(key, controls))
             await self._wait(released)
         finally:
             self._mode_handover = None
@@ -615,7 +613,6 @@ class OffPeakTopUp:
         self._owned = None
         self._session_charge_w = None
         self.native_target_soc = None
-        self._blocked = False
         self._retry_after = None
         self._release_failures = 0
         if self._recovery_alerted:
@@ -751,8 +748,7 @@ class OffPeakTopUp:
             except (HomeAssistantError, TimeoutError, _PauseTopUp) as err:
                 await self._retry_release(key, err)
             finally:
-                if fault and not self._blocked:
-                    self._blocked = True
+                if fault and self._retry_after is None:
                     self._retry_after = dt_util.utcnow() + _STOP_BUFFER
                     self.status = "Top-up paused: charge limit or command unconfirmed; retrying"
                 self._resume_after = dt_util.utcnow() + _STOP_BUFFER

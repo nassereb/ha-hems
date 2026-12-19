@@ -289,7 +289,6 @@ class MarstekTelemetry:
                 self_mode=mode is not None and WorkMode.SELF in mode.attributes.get("options", ()),
                 charge_w=_range(charge, "W"),
                 discharge_w=_range(discharge, "W"),
-                charge_soc=_range(charge_soc, "%"),
                 discharge_soc=_range(discharge_soc, "%"),
                 # Exposed ranges do not prove zero-limit behavior, SOC stop,
                 # solar-only charging, or safe mode transitions on this firmware.

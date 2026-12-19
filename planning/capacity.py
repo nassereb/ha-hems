@@ -6,7 +6,7 @@ conflicting sources. Supplies risk and reduction estimates to battery planning.
 
 from collections import deque
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta, tzinfo
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from itertools import pairwise
 from math import isfinite
@@ -89,7 +89,6 @@ class CapacityAssessment:
     elapsed_s: float
     remaining_s: float
     budget_wh: float
-    monthly_peak_w: float | None
     risk: Risk
     evidence: EnergyEvidence | None = None
     elapsed_average_w: float | None = None
@@ -144,9 +143,8 @@ class CapacityEngine:
     to account for timing uncertainty without counting repeated reports twice.
     """
 
-    def __init__(self, *, target_w: float, local_tz: tzinfo) -> None:
+    def __init__(self, *, target_w: float) -> None:
         self.configure_target(target_w)
-        self._local_tz = local_tz
         self._last_now: datetime | None = None
         self._quarter: Quarter | None = None
         self._counter: Reading[float] | None = None
@@ -182,7 +180,6 @@ class CapacityEngine:
         power = _recent(meter.power, now, signed=True)
         counter = _recent(meter.imported_energy, now)
         demand = _recent(meter.native_demand, now)
-        monthly = _recent(meter.monthly_peak, now)
         counter_evidence = self._observe_counter(quarter, counter)
         sustained = self._sustained_power(now, power)
         native_evidence = self._observe_native(quarter, demand)
@@ -197,17 +194,10 @@ class CapacityEngine:
             )
         )
 
-        monthly_w = None
-        if monthly is not None:
-            local = now.astimezone(self._local_tz)
-            month_start = local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-            if monthly.reported_at >= _utc(month_start) + _METER_RESET_GUARD:
-                monthly_w = monthly.value
         return _assess(
             quarter,
             now,
             self._target_w,
-            monthly_w,
             power,
             sustained,
             evidence,
@@ -327,7 +317,6 @@ def _assess(
     quarter: Quarter,
     now: datetime,
     target_w: float,
-    monthly_w: float | None,
     power: Reading[float] | None,
     sustained_w: float | None,
     evidence: EnergyEvidence | None,
@@ -339,7 +328,7 @@ def _assess(
     elapsed = (now - quarter.start).total_seconds()
     remaining = (quarter.end - now).total_seconds()
     budget = target_w * _QUARTER_HOURS
-    common = (quarter, target_w, elapsed, remaining, budget, monthly_w)
+    common = (quarter, target_w, elapsed, remaining, budget)
     if conflict:
         return CapacityAssessment(*common, Risk.METER_CONFLICT)
     if evidence is None:
