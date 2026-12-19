@@ -397,14 +397,17 @@ class BatteryControlManagerTests(unittest.IsolatedAsyncioTestCase):
         self.manager.disarm_for_policy_change({'top_up_target_soc': 75})
         self.assertTrue(self.manager.discharge_managed)
 
-    def test_capacity_status_reports_handoff_block_and_clears_after_recovery(self):
+    def test_capacity_status_keeps_other_batteries_available_during_recovery(self):
         self.manager.start_automatic()
         self.top_up.engaged = True
         self.top_up.status = 'Could not confirm charging stopped; retrying in 30s'
         self.assertTrue(self.manager.capacity_control_enabled)
         self.assertEqual(self.manager.capacity_status,
-                         'Waiting for top-up to release battery control: '
-                         'Could not confirm charging stopped; retrying in 30s')
+                         'Available on other eligible batteries while top-up releases its battery')
+        self.live.plan = BatteryPlan(Strategy.CAPACITY, targets=(Target('other', 10, discharge_w=800),))
+        self.assertEqual(self.manager.battery_strategy_state, 'capacity')
+        self.assertEqual(self.manager.battery_control_status,
+                         'Peak protection \u00b7 no battery support confirmed')
         self.top_up.engaged = False
         self.assertEqual(self.manager.capacity_status, 'Available to help limit quarter-hour import')
 

@@ -336,6 +336,120 @@ class LivePipelineTests(unittest.TestCase):
         self.assertEqual(result.authorized_discharge_w, 400)
         self.assertLessEqual(result.plan.targets[0].discharge_w, 400)
 
+    def test_capacity_isolates_any_unavailable_battery_for_any_fleet_size(self):
+        for size in (1, 2, 3, 5):
+            for bad_index in range(size):
+                for failure in ('offline', 'missing_ac', 'stale_ac', 'top_up_recovery', 'top_up_charging'):
+                    with self.subTest(size=size, bad_index=bad_index, failure=failure):
+                        keys = tuple(f'unit_{index}' for index in range(size))
+                        bad = keys[bad_index]
+                        proof = replace(PROOF, owner_parallel_cap=True,
+                                        unit_discharge_w=400, site_discharge_w=2400)
+                        pipeline = LiveControlPipeline(local_tz=UTC, options=lambda: {},
+                                                       permissions={key: proof for key in keys})
+                        native = executor({key: ARMED['battery'] for key in keys})
+                        fleet = {key: replace(UNIT, key=key) for key in keys}
+                        if failure == 'offline':
+                            fleet[bad] = Battery(key=bad, capabilities=Capabilities())
+                        elif failure == 'missing_ac':
+                            fleet[bad] = replace(fleet[bad], ac=None)
+                        elif failure == 'stale_ac':
+                            fleet[bad] = replace(fleet[bad], ac=Reading(800, NOW - timedelta(seconds=26)))
+                        else:
+                            # The owned unit looks fully ready; only its lock
+                            # distinguishes it from a discharge candidate.
+                            fleet[bad] = replace(fleet[bad], soc=99)
+                            if failure == 'top_up_charging':
+                                fleet[bad] = replace(fleet[bad], ac=Reading(-800, NOW))
+                        recovering = failure.startswith('top_up_')
+                        top_up = SimpleNamespace(temporary_charge_limit=None,
+                            temporary_manual_battery=None,
+                            owned_battery_key=bad if recovering else None)
+                        capacity = replace(assessment(), predicted_final_w=None,
+                                           required_reduction_w=2400)
+                        received = {}
+                        for _ in range(size + 1):
+                            frame = pipeline.frame(now=NOW, capacity=capacity,
+                                grid=Reading(5000, NOW), counter=Reading(1000, NOW),
+                                fleet=tuple(fleet.values()), pv=None, executor=native)
+                            pipeline.observe(frame, native, top_up)
+                            candidate = pipeline.candidate(frame, native,
+                                top_up_engaged=recovering,
+                                top_up_battery=top_up.owned_battery_key)
+                            if candidate is None:
+                                break
+                            proposal, scope = candidate
+                            self.assertIs(scope, Control.CAPACITY)
+                            self.assertNotEqual(proposal.battery, bad)
+                            self.assertEqual(proposal.value, 400)
+                            received[proposal.battery] = proposal.value
+                            fleet[proposal.battery] = replace(fleet[proposal.battery],
+                                max_discharge_w=proposal.value, ac=Reading(proposal.value, NOW))
+                        self.assertEqual(set(received), set(keys) - {bad})
+                        self.assertLessEqual(sum(received.values()) + (800 if failure == 'offline' else 0),
+                                             2400)
+
+    def test_partial_capacity_preserves_unit_reserves_cutoffs_and_site_ceiling(self):
+        keys = ('offline', 'small', 'low_soc', 'cutoff', 'other')
+        proof = replace(PROOF, owner_parallel_cap=True, site_discharge_w=1300)
+        permissions = {key: proof for key in keys}
+        permissions['small'] = replace(proof, unit_discharge_w=450)
+        pipeline = LiveControlPipeline(local_tz=UTC, options=lambda: {}, permissions=permissions)
+        native = executor({key: ARMED['battery'] for key in keys})
+        fleet = {
+            'offline': Battery(key='offline', capabilities=Capabilities()),
+            'small': replace(UNIT, key='small', soc=90, capabilities=replace(
+                UNIT.capabilities, discharge_w=NativeRange(0, 350, 50))),
+            'low_soc': replace(UNIT, key='low_soc', soc=12),
+            'cutoff': replace(UNIT, key='cutoff', soc=99, discharge_cutoff=100,
+                              capabilities=replace(UNIT.capabilities, discharge_soc=NativeRange(10, 100, 1))),
+            'other': replace(UNIT, key='other', soc=50),
+        }
+        received = {}
+        for _ in range(4):
+            frame = pipeline.frame(now=NOW,
+                capacity=replace(assessment(), predicted_final_w=None, required_reduction_w=2400),
+                grid=Reading(5000, NOW), counter=Reading(1000, NOW),
+                fleet=tuple(fleet.values()), pv=None, executor=native)
+            pipeline.observe(frame, native, TOP_UP)
+            candidate = pipeline.candidate(frame, native, top_up_engaged=False)
+            if candidate is None:
+                break
+            proposal, scope = candidate
+            self.assertIs(scope, Control.CAPACITY)
+            received[proposal.battery] = proposal.value
+            fleet[proposal.battery] = replace(fleet[proposal.battery],
+                max_discharge_w=proposal.value, ac=Reading(proposal.value, NOW))
+        self.assertEqual(received, {'small': 350, 'other': 150})
+        self.assertEqual(sum(received.values()) + 800, 1300)
+
+    def test_capacity_accounts_for_configured_battery_missing_from_telemetry(self):
+        proof = replace(PROOF, owner_parallel_cap=True, site_discharge_w=1300)
+        pipeline = LiveControlPipeline(local_tz=UTC, options=lambda: {},
+                                       permissions={'battery': proof, 'missing': proof})
+        frame = pipeline.frame(now=NOW, capacity=replace(assessment(), predicted_final_w=None),
+            grid=Reading(3000, NOW), counter=Reading(1000, NOW), fleet=(UNIT,),
+            pv=None, executor=self.executor)
+        pipeline.observe(frame, self.executor, TOP_UP)
+        self.assertEqual(pipeline.candidate(frame, self.executor, top_up_engaged=False),
+                         (Proposal('battery', Setting.DISCHARGE_W, 500), Control.CAPACITY))
+
+    def test_unaligned_battery_does_not_veto_fresh_capacity_peers(self):
+        keys = ('old', 'fresh', 'other')
+        proof = replace(PROOF, owner_parallel_cap=True, site_discharge_w=2400)
+        pipeline = LiveControlPipeline(local_tz=UTC, options=lambda: {},
+                                       permissions={key: proof for key in keys})
+        native = executor({key: ARMED['battery'] for key in keys})
+        fleet = (replace(UNIT, key='old', ac=Reading(0, NOW - timedelta(seconds=24))),
+                 replace(UNIT, key='fresh'), replace(UNIT, key='other'))
+        frame = pipeline.frame(now=NOW,
+            capacity=replace(assessment(), predicted_final_w=None, required_reduction_w=2400),
+            grid=Reading(5000, NOW - timedelta(seconds=10)), counter=Reading(1000, NOW),
+            fleet=fleet, pv=None, executor=native)
+        pipeline.observe(frame, native, TOP_UP)
+        self.assertEqual(pipeline.candidate(frame, native, top_up_engaged=False),
+                         (Proposal('fresh', Setting.DISCHARGE_W, 800), Control.CAPACITY))
+
 
 if __name__ == "__main__":
     unittest.main()

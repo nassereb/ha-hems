@@ -249,4 +249,5 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
         )
 
     def _native_candidate(self, frame: FleetSnapshot):
-        return self.live.candidate(frame, self.native, top_up_engaged=self.top_up.engaged)
+        return self.live.candidate(frame, self.native, top_up_engaged=self.top_up.engaged,
+                                   top_up_battery=self.top_up.owned_battery_key)

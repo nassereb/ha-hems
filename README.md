@@ -13,6 +13,12 @@ The **Battery strategy** sensor is enabled by default. Its unique ID ends in
 Delete obsolete entities manually from Home Assistant's entity registry and update
 dashboards or automations that referenced them.
 
+Version **0.7.25** keeps peak protection available when a battery is offline,
+unavailable, charging or still owned by top-up recovery. Other eligible batteries
+can discharge within their own reserves, native limits and remaining site
+allowance. Missing peer discharge limits reserve the full 800 W unit ceiling;
+HEMS never treats missing power readings as measured zero.
+
 Version **0.7.24** adds a fallback for batteries that reject direct RS485-off:
 select Standby, explicitly write Self Consumption (`anti_feed`) even if already
 selected, then retry RS485-off. Fresh device reports must confirm the handoff;
@@ -33,8 +39,8 @@ supervision of native completion and retries for interrupted releases.
 Enable **Charge to SOC** on each
 battery in the Marstek integration. Missing or unconfirmed targets pause charging;
 HEMS does not fall back to unbounded forced charging.
-Capacity status now explains when a handoff blocks peak support. Regression
-tests verify that peak-support commands resume automatically after recovery.
+Capacity status shows that peak support remains available on other eligible
+batteries during a handoff. Regression tests verify partial-fleet dispatch.
 
 Release **0.7.20** replaces Winter energy preservation and the ordinary discharge
 threshold with a fixed **Peak protection reserve**, defaulting to **20%**.
@@ -98,7 +104,8 @@ flowchart LR
 
 Monitoring continues when controls are off. Appliance readings are optional
 observations; HEMS does not pause or resume appliances. While top-up owns battery
-control or is releasing it, native discharge commands wait.
+control or is releasing it, ordinary discharge waits; peak protection can use
+other eligible batteries.
 
 ### What HEMS tries to achieve
 
@@ -380,12 +387,19 @@ that release successfully pause for 30 seconds before reassessing charging.
 The **Off-peak battery top-up** switch attributes give
 the detailed status when the strategy sensor reports `waiting`.
 
-Capacity protection remains enabled and keeps detecting quarter-hour risks while
-a top-up handoff is pending. Its status explicitly shows that it is waiting for
-top-up to release battery control, including the recovery reason. Discharge
-commands remain blocked until the release is verified to avoid opposing battery
-flows. After recovery, fresh peak-support decisions can dispatch immediately;
-the 30-second delay before another charging step does not delay capacity support.
+Capacity protection continues while a top-up handoff is pending. The battery
+owned by top-up remains excluded from discharge commands until release is
+verified, while other eligible batteries can provide peak support immediately.
+Offline, unavailable, stale or charging batteries are also excluded individually;
+this applies to any battery position and configured fleet size. The measured grid
+already includes their physical flows. HEMS uses fresh eligible AC readings for
+compensation and reserves site discharge allowance for excluded peers: their
+known cap (or 800 W when unknown), increased for any higher fresh measured
+discharge. Each responding battery still needs its own permissions, SOC reserve,
+native range and cutoff checks. Parallel approvals and the total installation
+limit still apply. Capacity status reports availability on the remaining eligible
+batteries. Top-up retains ownership and retries its own release independently;
+it cannot start another charge while any battery is discharging.
 
 Temporary charge-power limits are restored only while their current readback
 still matches the value HEMS set. A newer manual setting is preserved and reported
@@ -466,8 +480,8 @@ controller and releases control if the battery is already at or above the new
 target. Raising it leaves the current five-point step unchanged and allows later
 steps toward the higher target. Native battery cutoffs are not raised by this
 setting. Changing the target does not enable top-up or disarm ordinary discharge.
-Live discharge commands wait while HEMS top-up owns battery control or is
-releasing it.
+Ordinary discharge commands wait while HEMS top-up owns battery control or is
+releasing it. Peak protection can still dispatch to other eligible batteries.
 
 ## What to look at first in Home Assistant
 
@@ -498,8 +512,9 @@ The grid power sensor and cumulative import-energy sensor are required. Other
 meter diagnostics, solar, and load inputs are optional, but missing inputs can
 block decisions that depend on them. Battery configuration currently accepts
 no batteries for meter monitoring, or exactly **three** compatible Marstek devices.
-This is an installation-specific integration, not yet a general controller for
-arbitrary fleet sizes or battery brands.
+Capacity planning and dispatch handle any configured fleet size, including
+partial availability. Setup and top-up remain specific to the three-device
+Marstek installation; this is not yet a general controller for other brands.
 
 In HEMS setup/options, select the meter entities and configure the battery, solar,
 and appliance inputs you have. Verify readings before enabling live control.

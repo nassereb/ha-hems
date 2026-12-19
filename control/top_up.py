@@ -100,8 +100,8 @@ class _PauseTopUp(Exception):
 class OffPeakTopUp:
     """Own a charging step from native target setup through verified release.
 
-    Watches power, SOC and headroom while Marstek charges. Recovery retries keep
-    other battery commands blocked until the handoff is confirmed.
+    Watches power, SOC and headroom while Marstek charges. Recovery keeps this
+    battery reserved and prevents the next charge until handoff is confirmed.
     """
 
     def __init__(
@@ -165,8 +165,13 @@ class OffPeakTopUp:
 
     @property
     def engaged(self) -> bool:
-        """Do not dispatch discharge caps while HEMS is handing back RS485 control."""
+        """Retain ownership throughout charging and the verified RS485 handoff."""
         return self._task is not None or self._owned is not None
+
+    @property
+    def owned_battery_key(self) -> str | None:
+        """Keep discharge commands away from this unit until release is verified."""
+        return self._owned
 
     @property
     def battery(self) -> str | None:

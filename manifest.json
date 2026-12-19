@@ -9,5 +9,5 @@
   "iot_class": "local_push",
   "requirements": [],
   "single_config_entry": true,
-  "version": "0.7.24"
+  "version": "0.7.25"
 }

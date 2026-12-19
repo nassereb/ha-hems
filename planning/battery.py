@@ -24,6 +24,7 @@ from ..models.battery import (
     Strategy,
     Target,
     WorkMode,
+    capacity_fleet,
     underlying_net_demand,
 )
 from .capacity import Risk
@@ -114,6 +115,12 @@ class _BatteryPlanner(ABC):
         self._last_now = s.now
         if not s.batteries:
             return BatteryPlan(Strategy.NOT_CONFIGURED)
+        partial = False
+        reserved_discharge = 0.0
+        if s.capacity_risk in _RISK or s.peak_correction_w is not None:
+            original_count = len(s.batteries)
+            s, reserved_discharge = capacity_fleet(s)
+            partial = len(s.batteries) < original_count
         net = underlying_net_demand(s)
         reserve = self._policy.peak_soc_reserve
         correction = s.peak_correction_w
@@ -131,6 +138,8 @@ class _BatteryPlanner(ABC):
             for b in s.batteries
         )
         blockers: set[str] = set()
+        if partial:
+            blockers.add("some_batteries_unavailable_for_capacity")
         if not ready:
             strategy = Strategy.DEGRADED
             blockers.add("unavailable_or_unaligned_battery_data")
@@ -155,7 +164,8 @@ class _BatteryPlanner(ABC):
                     if s.capacity_risk is Risk.UNAVOIDABLE
                     else min(net, active_discharge + required)
                 )
-                targets = self._allocate(s, targets, demand, discharge=True, emergency=True)
+                targets = self._allocate(s, targets, demand, discharge=True, emergency=True,
+                                         reserved_discharge_w=reserved_discharge)
         elif s.capacity_risk in {Risk.STALE, Risk.METER_CONFLICT}:
             strategy = Strategy.DEGRADED
             blockers.add("capacity_inputs_unreliable")
@@ -232,9 +242,14 @@ class _BatteryPlanner(ABC):
         *,
         discharge: bool = False,
         emergency: bool = False,
+        reserved_discharge_w: float = 0,
     ) -> tuple[Target, ...]:
         site_cap = self._site.discharge_w if discharge else self._site.charge_w
         site_max = FLEET_LIMIT_W if discharge else self.fleet_charge_limit_w
+        if discharge:
+            site_max = max(0, site_max - reserved_discharge_w)
+            if site_cap is not None:
+                site_cap = max(0, site_cap - reserved_discharge_w)
         remaining = max(
             0.0, min(requested, site_max, site_cap if site_cap is not None else site_max)
         )
@@ -252,12 +267,19 @@ class _BatteryPlanner(ABC):
                     self._policy.emergency_soc_reserve,
                     minimum if minimum is not None else reserve,
                 )
+                if (battery.discharge_cutoff is not None and c.discharge_soc is not None
+                        and c.discharge_soc.accepts(battery.discharge_cutoff)):
+                    reserve = max(reserve, battery.discharge_cutoff)
             caps = self._policy.unit_caps.get(battery.key, UnitCaps())
             if discharge:
                 cutoff = _discharge_cutoff(battery, reserve)
                 # Treat the entry margin as a policy guard, not a forced discharge target.
-                margin = 0 if emergency or battery.key in previous else 2
-                if battery.soc <= reserve + margin:
+                margin = 0 if battery.key in previous else 2
+                if emergency:
+                    minimum_soc = reserve + (1 if battery.max_discharge_w else 3)
+                    if battery.soc < minimum_soc:
+                        continue
+                elif battery.soc <= reserve + margin:
                     continue
                 limit = c.discharge_w
             else:

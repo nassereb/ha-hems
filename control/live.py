@@ -1,7 +1,7 @@
 """Connect live battery planning to permission and safety checks.
 
 Adds configured capabilities to fresh readings, calculates targets, and selects
-the next allowed native setting change. Top-up ownership blocks discharge dispatch.
+the next allowed native setting change. Peak support can isolate unavailable units.
 """
 
 from collections.abc import Callable, Mapping
@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Any
 
 from ..const import CAPACITY_PROTECTION, METER_MAX_AGE
 from ..models.battery import (
-    Battery, BatteryPlan, FleetSnapshot, Proposal, SiteLimits, Strategy,
+    Battery, BatteryPlan, Capabilities, FleetSnapshot, Proposal, SiteLimits, Strategy,
+    capacity_fleet,
 )
 from ..models.readings import Reading
 from ..models.state import LiveControlResult
@@ -63,11 +64,17 @@ class LiveControlPipeline:
             emergency = capacity_enabled and (
                 frame.capacity_risk in CAPACITY_RISK or frame.peak_correction_w is not None
             )
-            self._configure_live(executor, emergency=emergency)
+            plan_frame = frame
+            if emergency and (key := getattr(top_up, "owned_battery_key", None)) is not None:
+                plan_frame = replace(frame, capacity_excluded=frame.capacity_excluded | {key})
+            capacity_keys = (
+                {b.key for b in capacity_fleet(plan_frame)[0].batteries} if emergency else None
+            )
+            self._configure_live(executor, emergency=emergency, capacity_keys=capacity_keys)
             if not capacity_enabled and frame.capacity_risk in CAPACITY_RISK:
-                frame = replace(frame, capacity_risk=Risk.WAITING)
+                frame = plan_frame = replace(frame, capacity_risk=Risk.WAITING)
             # Set the plan before observe: the executor synchronously calls candidate().
-            self.plan = self._policy.observe(frame)
+            self.plan = self._policy.observe(plan_frame)
             executor.observe(
                 frame,
                 temporary_charge_limit=top_up.temporary_charge_limit,
@@ -109,8 +116,11 @@ class LiveControlPipeline:
             default=None,
         )
 
-    def _configure_live(self, executor: NativeExecutor, *, emergency: bool) -> None:
-        armed = [self._permissions[key] for key in executor.armed]
+    def _configure_live(
+        self, executor: NativeExecutor, *, emergency: bool, capacity_keys: set[str] | None = None,
+    ) -> None:
+        armed = [self._permissions[key] for key in executor.armed
+                 if capacity_keys is None or key in capacity_keys]
         self._policy.configure_site(
             SiteLimits(
                 self._site_limit("site_discharge_w"),
@@ -184,6 +194,9 @@ class LiveControlPipeline:
                 )
             )
         peak_correction = None
+        present = {unit.key for unit in prepared}
+        prepared.extend(Battery(key=key, capabilities=Capabilities())
+                        for key in self._permissions if key not in present)
         if (
             capacity is not None
             and self.capacity_control_enabled(executor)
@@ -209,10 +222,16 @@ class LiveControlPipeline:
         executor: NativeExecutor,
         *,
         top_up_engaged: bool,
+        top_up_battery: str | None = None,
     ) -> tuple[Proposal, Control] | None:
         # Fresh states feed the same gate again after the journal write.
+        capacity_enabled = self.capacity_control_enabled(executor)
         if top_up_engaged:
-            return None  # Release the forced charge before dispatching discharge caps.
+            if not capacity_enabled or top_up_battery is None or not (
+                frame.capacity_risk in CAPACITY_RISK or frame.peak_correction_w is not None
+            ):
+                return None
+            frame = replace(frame, capacity_excluded=frame.capacity_excluded | {top_up_battery})
         permissions = {
             key: replace(
                 p,
@@ -221,7 +240,6 @@ class LiveControlPipeline:
             )
             for key, p in self._permissions.items()
         }
-        capacity_enabled = self.capacity_control_enabled(executor)
         policy = BatteryPolicy.from_options(self._options())
         targets = self.plan.targets if self.plan else ()
         if self.plan and self.plan.strategy is Strategy.CAPACITY:

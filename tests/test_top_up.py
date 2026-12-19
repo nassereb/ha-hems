@@ -404,7 +404,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
             if not (self.stale_mode and entity.startswith('select.work_')):
                 state.last_reported = self.now
         for key, unit in self.units.items():
-            if not self.stale_ac:
+            if not self.stale_ac and unit.ac is not None:
                 self.units[key] = replace(unit, ac=Reading(unit.ac.value, self.now))
         capacity = assessment(self.risk, predicted=self.grid_w)
         capacity = replace(capacity, quarter=quarter_at(self.now), remaining_allowed_average_w=2500,
@@ -1097,9 +1097,28 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
             await self.top_up._adapter.write_top_up('0', controls, controls.soc_target,
                 'set_value', charge_w=500, goal_soc=25, value=25)
 
-    async def capacity_resumes_after_failed_handoff(self, risk):
+    async def capacity_dispatch_with_unavailable_peer(self, risk, *, offline=False):
         """Use the real planner, safety gate, executor, adapter and top-up controller."""
         await self.charging()
+        if offline:
+            await self.finish_step(25)
+            self.top_up.disable()
+            blocked = '1'
+            self.units[blocked] = replace(self.units[blocked], soc=None, ac=None, mode=None,
+                                          max_charge_w=None, max_discharge_w=None)
+        else:
+            blocked = self.top_up.owned_battery_key
+            self.failed_stops = 100  # Keep both direct and fallback release stuck.
+            task = self.top_up._task
+            self.risk = risk
+            self.grid_w = 3480
+            self.report()
+            await asyncio.wait_for(task, 1)
+            self.assertTrue(self.top_up.engaged)
+            self.assertTrue(self.top_up._blocked)
+        self.risk = risk
+        self.grid_w = 3480
+        self.report()
         permissions = {key: replace(PROOF, site_discharge_w=2400,
                                     owner_parallel_cap=True) for key in self.units}
         self.pipeline = LiveControlPipeline(local_tz=self.now.tzinfo, options=lambda: {},
@@ -1120,8 +1139,11 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
         self.native = NativeExecutor(self.hass, 'recovery-test', self.top_up._adapter,
             live_frame, lambda frame: self.pipeline.candidate(frame, self.native,
-                top_up_engaged=self.top_up.engaged), Mock(), automatic_management=lambda: True)
+                top_up_engaged=self.top_up.engaged,
+                top_up_battery=self.top_up.owned_battery_key), Mock(), automatic_management=lambda: True)
         for key, proof in permissions.items():
+            if offline and key == blocked:
+                continue
             self.native.arm(key, Control.DISCHARGE, proof)
             self.native.arm(key, Control.CAPACITY, proof)
 
@@ -1130,53 +1152,37 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.current = replace(self.current, native_busy=self.native.busy)
 
         self.on_report = evaluate
-        self.risk = risk
-        self.grid_w = 3480
-        self.interrupt_standby = True
-        self.failed_stops = 2
-        charging = self.top_up._task
-        self.report()  # A peak preempts charging before the SOC goal is reached.
-        await asyncio.wait_for(charging, 1)
-        self.assertEqual(self.units['0'].soc, 20)
-        self.assertTrue(self.top_up.engaged)
-        self.assertTrue(self.pipeline.capacity_control_enabled(self.native))
-        self.assertIsNone(self.native._task)
+        self.writes.clear()
+        expected = set(self.units) - {blocked}
+        for _ in range(5):
+            self.report(30)
+            if self.native._task is not None:
+                await asyncio.wait_for(self.native._task, 2)
+            if expected <= self.native.owned_capacity:
+                break
         self.assertEqual(self.pipeline.plan.strategy, Strategy.CAPACITY)
-        self.assertTrue(any(target.discharge_w > 0 for target in self.pipeline.plan.targets))
-        self.assertIsNone(self.pipeline.candidate(live_frame(self.now), self.native,
-                                                 top_up_engaged=self.top_up.engaged))
-        self.report(29)
-        self.assertIsNone(self.native._task)
-        self.assertTrue(all(unit.max_discharge_w == 0 for unit in self.units.values()))
+        self.assertEqual(self.native.owned_capacity, expected)
+        commands = [data for _, service, data in self.writes if service == 'set_value'
+                    and data['entity_id'].startswith('number.discharge_')]
+        self.assertEqual({data['entity_id'] for data in commands},
+                         {f'number.discharge_{key}' for key in expected})
+        self.assertTrue(all(0 < data['value'] <= 800 for data in commands))
+        self.assertLessEqual(sum(self.units[key].max_discharge_w for key in expected), 1600)
+        self.assertTrue(all(self.units[key].ac.value > 0 for key in expected))
+        if not offline:
+            self.assertTrue(self.top_up.engaged)
+            self.assertEqual(self.top_up.owned_battery_key, blocked)
+            self.assertEqual(self.units[blocked].max_discharge_w, 0)
+            self.assertIsNotNone(self.top_up.temporary_charge_limit)
 
-        self.report(1)
-        await asyncio.wait_for(self.top_up._task, 1)
-        self.assertFalse(self.top_up.engaged)
-        self.assertTrue(all(self.states[b.control].state == 'off' for b in self.bindings.values()))
-        self.assertTrue(all(unit.mode is WorkMode.SELF for unit in self.units.values()))
-        self.assertTrue(all(unit.ac.value == 0 for unit in self.units.values()))
-        self.assertEqual(self.units['0'].max_charge_w, 1200)
-        # Capacity dispatch uses the next fresh observation immediately; it does
-        # not inherit top-up's 30-second delay before another charging step.
-        self.assertLess(self.now, self.top_up._resume_after)
-        self.report()
-        self.assertIsNotNone(self.native._task)
-        requested = self.native._pending.proposal
-        self.assertEqual(requested.setting, Setting.DISCHARGE_W)
-        self.assertGreater(requested.value, 0)
-        await asyncio.wait_for(self.native._task, 2)
-        self.assertEqual(self.native.status[requested.battery], 'confirmed')
-        self.assertIn(requested.battery, self.native.owned_capacity)
-        self.assertGreater(self.units[requested.battery].ac.value, 0)
-        self.assertTrue(self.top_up.enabled)
-        self.assertIsNone(self.top_up._task)
-        self.assertTrue(all(Control.CAPACITY in scopes for scopes in self.native.armed.values()))
+    async def test_capacity_dispatches_to_other_batteries_during_stuck_release_at_risk(self):
+        await self.capacity_dispatch_with_unavailable_peer(Risk.AT_RISK)
 
-    async def test_capacity_dispatch_resumes_after_failed_top_up_handoff_at_risk(self):
-        await self.capacity_resumes_after_failed_handoff(Risk.AT_RISK)
+    async def test_capacity_dispatches_to_other_batteries_during_stuck_release_when_unavoidable(self):
+        await self.capacity_dispatch_with_unavailable_peer(Risk.UNAVOIDABLE)
 
-    async def test_capacity_dispatch_resumes_after_failed_top_up_handoff_when_unavoidable(self):
-        await self.capacity_resumes_after_failed_handoff(Risk.UNAVOIDABLE)
+    async def test_capacity_dispatches_to_both_healthy_batteries_when_one_is_offline(self):
+        await self.capacity_dispatch_with_unavailable_peer(Risk.AT_RISK, offline=True)
 
 
 if __name__ == '__main__':

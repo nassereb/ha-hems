@@ -4,7 +4,7 @@ Separates observed state from desired targets and proposed setting changes.
 Telemetry, planning and control use these records without HA service payloads.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from math import isfinite
@@ -160,6 +160,59 @@ class FleetSnapshot:
     reduction_w: float | None = None
     allowed_import_w: float | None = None
     peak_correction_w: float | None = None  # Signed adjustment to existing peak support.
+    capacity_excluded: frozenset[str] = frozenset()  # E.g. a battery still owned by top-up.
+
+
+def capacity_fleet(s: FleetSnapshot) -> tuple[FleetSnapshot, float]:
+    """Use independently ready batteries and reserve site power for excluded peers.
+
+    The measured grid already includes excluded batteries' actual flows. Adding
+    only eligible AC gives a conservative demand estimate without inventing
+    missing AC readings. Unknown peer caps reserve the full native unit ceiling.
+    """
+    eligible = []
+    reserved = 0.0
+
+    def reservation(b: Battery) -> float:
+        cap = b.max_discharge_w
+        ac = b.ac
+        return max(
+            cap if cap is not None and isfinite(cap) and cap >= 0 else UNIT_LIMIT_W,
+            max(0, ac.value) if ac is not None and isfinite(ac.value)
+            and ac.is_fresh(s.now, timedelta(seconds=25)) else 0,
+        )
+
+    for b in s.batteries:
+        aligned = (
+            b.ac is not None and isfinite(b.ac.value)
+            and b.ac.is_fresh(s.now, timedelta(seconds=25))
+            and s.grid is not None
+            and s.grid.is_fresh(s.now, METER_MAX_AGE)
+            and abs(b.ac.reported_at - s.grid.reported_at) <= timedelta(seconds=15)
+        )
+        if (
+            b.key not in s.capacity_excluded
+            and aligned and -IDLE_W <= b.ac.value <= UNIT_LIMIT_W
+            and b.mode is WorkMode.SELF and b.grid_lease is None
+            and b.soc is not None and 0 <= b.soc <= 100
+            and all(value is not None and isfinite(value) and value >= 0
+                    for value in (b.max_charge_w, b.max_discharge_w))
+        ):
+            eligible.append(b)
+        else:
+            reserved += reservation(b)
+    # Each reading can align with the grid while spanning too wide a window
+    # with another battery. Exclude old outliers instead of vetoing the fleet.
+    latest = max((b.ac.reported_at for b in eligible), default=s.now)
+    if s.grid is not None:
+        latest = max(latest, s.grid.reported_at) if eligible else latest
+    aligned_units = []
+    for b in eligible:
+        if latest - b.ac.reported_at <= timedelta(seconds=15):
+            aligned_units.append(b)
+        else:
+            reserved += reservation(b)
+    return replace(s, batteries=tuple(aligned_units)), reserved
 
 
 def underlying_net_demand(s: FleetSnapshot) -> float | None:

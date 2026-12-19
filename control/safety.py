@@ -19,6 +19,7 @@ from ..models.battery import (
     Setting,
     Target,
     WorkMode,
+    capacity_fleet,
     underlying_net_demand,
 )
 from ..planning.capacity import Risk
@@ -74,6 +75,11 @@ def live_stage(
     capacity_enabled: bool = True,
 ) -> tuple[Proposal, Control] | None:
     """Validate a single native change, independent of unrelated unarmed capabilities."""
+    reserved = 0.0
+    if capacity_enabled and (s.capacity_risk in _EMERGENCY or s.peak_correction_w is not None):
+        s, reserved = capacity_fleet(s)
+        eligible = {b.key for b in s.batteries}
+        armed = {key: scopes for key, scopes in armed.items() if key in eligible}
     net = underlying_net_demand(s)
     if (
         net is None
@@ -245,7 +251,7 @@ def live_stage(
             discharge_target = c.discharge_w.below(discharge_target) or 0
         present_discharge = sum(unit.max_discharge_w for unit in s.batteries)
         peer_caps = present_discharge - discharge
-        available_discharge = p.site_discharge_w - peer_caps
+        available_discharge = p.site_discharge_w - reserved - peer_caps
         if can_discharge or restore is not None:
             if c.discharge_w is not None:
                 discharge_target = (

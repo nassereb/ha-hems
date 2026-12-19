@@ -263,6 +263,8 @@ class BatteryControlManager:
     @property
     def battery_strategy_state(self) -> str:
         """Report the current controller decision, including top-up ownership."""
+        if self._capacity_support_planned:
+            return Strategy.CAPACITY.value
         if self._top_up.engaged:
             if self._top_up.status == "Charging":
                 return "top_up"
@@ -277,7 +279,7 @@ class BatteryControlManager:
 
     @property
     def battery_control_status(self) -> str:
-        if self._top_up.engaged:
+        if self._top_up.engaged and not self._capacity_support_planned:
             return self._top_up.status
         if self._native.needs_reconciliation:
             return "Check battery settings before restarting HEMS"
@@ -296,7 +298,9 @@ class BatteryControlManager:
         if self._live.plan is None:
             return "Waiting for battery readings"
         state = self._state()
-        if any(b.mode is not WorkMode.SELF for b in state.fleet if b.mode is not None):
+        if self._live.plan.strategy is not Strategy.CAPACITY and any(
+            b.mode is not WorkMode.SELF for b in state.fleet if b.mode is not None
+        ):
             return "Waiting for all batteries to be in Self Consumption"
         if self._live.plan.strategy is Strategy.PRESERVE:
             return "Saving battery energy · no household demand"
@@ -341,10 +345,18 @@ class BatteryControlManager:
         return "Monitoring only"
 
     @property
+    def _capacity_support_planned(self) -> bool:
+        return bool(
+            self._native.active and self._live.plan
+            and self._live.plan.strategy is Strategy.CAPACITY
+            and any(t.discharge_w for t in self._live.plan.targets)
+        )
+
+    @property
     def capacity_status(self) -> str:
         if self.capacity_control_enabled:
             if self._top_up.engaged:
-                return f"Waiting for top-up to release battery control: {self._top_up.status}"
+                return "Available on other eligible batteries while top-up releases its battery"
             return "Available to help limit quarter-hour import"
         if not self._entry.options.get(CAPACITY_PROTECTION, True):
             return "Off · quarter-hour monitoring continues"
