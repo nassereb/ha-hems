@@ -88,6 +88,7 @@ class BatteryControlManagerTests(unittest.IsolatedAsyncioTestCase):
         self.manager.resume_saved_controls()
         self.assertTrue(self.native.active)
         self.assertTrue(self.top_up.enabled)
+        self.manager.resume_saved_controls()
         self.top_up.enable.assert_called_once_with()
 
     def test_off_preferences_stay_off_after_restart(self):
@@ -119,10 +120,12 @@ class BatteryControlManagerTests(unittest.IsolatedAsyncioTestCase):
         self.manager.start_automatic()
         self.manager.set_top_up(True)
         self.restart()
+        self.top_up.enable.reset_mock()
         self.manager.stop_automatic()
         self.manager.resume_saved_controls()
         self.assertFalse(self.manager.automatic_enabled)
         self.assertFalse(self.manager.top_up_enabled)
+        self.top_up.enable.assert_not_called()
 
     def test_top_up_resume_waits_for_readiness(self):
         self.manager.set_top_up(True)

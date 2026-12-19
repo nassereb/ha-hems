@@ -51,8 +51,6 @@ class BatteryControlManager:
         self._top_up = top_up
         self._refresh = refresh
         self._state = state
-        # Restore operator intent only. Fresh observations must pass normal checks.
-        self._resume_top_up = entry.options.get(OFF_PEAK_TOP_UP, False) is True
 
     def _save_enabled(self, key: str, enabled: bool) -> None:
         if self._entry.options.get(key) is enabled:
@@ -67,14 +65,13 @@ class BatteryControlManager:
 
     @property
     def top_up_enabled(self) -> bool:
-        return self._resume_top_up or self._top_up.enabled
+        return self._entry.options.get(OFF_PEAK_TOP_UP, False) is True
 
     def set_top_up(self, enabled: bool) -> None:
         if enabled:
             self._top_up.enable()
         else:
             self._top_up.disable()
-        self._resume_top_up = False
         self._save_enabled(OFF_PEAK_TOP_UP, enabled)
         self._refresh()
 
@@ -85,13 +82,11 @@ class BatteryControlManager:
                 self.start_automatic()
             except HomeAssistantError:
                 pass  # The next observation retries without bypassing arming checks.
-        if self._resume_top_up:
+        if self.top_up_enabled and not self._top_up.enabled:
             try:
                 self._top_up.enable()
             except HomeAssistantError as err:
                 self._top_up.status = f"Waiting to resume: {err}"
-            else:
-                self._resume_top_up = False
 
     @property
     def peak_reserve(self) -> int:

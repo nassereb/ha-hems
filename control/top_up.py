@@ -36,6 +36,7 @@ _ROLLOVER_GRACE = timedelta(seconds=5)
 _WRITE_TIMEOUT = 15
 _READ_TIMEOUT = 35
 _RETRY_DELAYS = (30, 60, 120, 300)
+_RELEASE_ALERT_THRESHOLD = 3
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -127,7 +128,6 @@ class OffPeakTopUp:
         self._owned: str | None = None
         self._retry_after: datetime | None = None
         self._release_failures = 0
-        self._recovery_alerted = False
         self.temporary_charge_limit: tuple[str, int, int] | None = None
         self._mode_handover: tuple[str, Context] | None = None
         self._closed = False
@@ -496,8 +496,7 @@ class OffPeakTopUp:
         self.status = f"Could not confirm charging stopped; retrying in {delay}s"
         _LOGGER.warning("Top-up release unconfirmed for %s (%s); retrying in %ss",
                         key, type(err).__name__, delay)
-        if self._release_failures >= 3 and not self._recovery_alerted:
-            self._recovery_alerted = True
+        if self._release_failures == _RELEASE_ALERT_THRESHOLD:
             name = self._telemetry.names.get(key, key)
             await self._notification(key, f"Could not confirm charging stopped on {name}. "
                                      "Check RS485 and battery settings. HEMS is retrying "
@@ -614,10 +613,10 @@ class OffPeakTopUp:
         self._session_charge_w = None
         self.native_target_soc = None
         self._retry_after = None
+        alerted = self._release_failures >= _RELEASE_ALERT_THRESHOLD
         self._release_failures = 0
-        if self._recovery_alerted:
+        if alerted:
             await self._notification(key, None)
-            self._recovery_alerted = False
         self.status = "Waiting for the next top-up" if self.enabled else "Off"
         self._resume_after = dt_util.utcnow() + _STOP_BUFFER
 

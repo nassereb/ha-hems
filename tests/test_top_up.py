@@ -707,8 +707,10 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.charging()
         self.failed_stops = 10  # Two Off attempts per failed release.
         await self.finish_step(25)
-        for delay in (30, 60, 120, 300, 300):
+        for failures, delay in enumerate((30, 60, 120, 300, 300), start=1):
             self.assertEqual(self.top_up._retry_after - self.now, timedelta(seconds=delay))
+            self.assertEqual(sum(domain == 'persistent_notification' and service == 'create'
+                                 for domain, service, _ in self.writes), int(failures >= 3))
             self.report(delay - 1)
             self.assertIsNone(self.top_up._task)
             self.report(1)
