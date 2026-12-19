@@ -87,8 +87,7 @@ def executor(armed=None):
     return result
 
 
-TOP_UP = SimpleNamespace(temporary_charge_limit=None, temporary_manual_battery=None,
-                         owned_battery_key=None)
+TOP_UP = SimpleNamespace(owned_battery_key=None)
 
 
 class LivePipelineTests(unittest.TestCase):
@@ -212,17 +211,10 @@ class LivePipelineTests(unittest.TestCase):
         self.assertEqual(result, LiveControlResult())
         self.assertEqual(self.executor.observed, [])
 
-    def test_top_up_blocks_candidate_and_its_temporary_settings_are_forwarded(self):
-        top_up = SimpleNamespace(temporary_charge_limit=("battery", 0, 800),
-                                 temporary_manual_battery="battery", owned_battery_key=None)
+    def test_top_up_without_a_known_owned_battery_blocks_dispatch(self):
         frame = self.frame()
-        self.pipeline.observe(frame, self.executor, top_up)
         self.assertIsNotNone(self.pipeline.candidate(frame, self.executor, top_up_engaged=False))
         self.assertIsNone(self.pipeline.candidate(frame, self.executor, top_up_engaged=True))
-        self.assertEqual(self.executor.observed[0][1], {
-            "temporary_charge_limit": top_up.temporary_charge_limit,
-            "temporary_manual_battery": top_up.temporary_manual_battery,
-        })
 
     def test_capacity_option_is_read_again_at_final_safety_gate(self):
         frame = self.frame()
@@ -436,9 +428,7 @@ class LivePipelineTests(unittest.TestCase):
                             if failure == 'top_up_charging':
                                 fleet[bad] = replace(fleet[bad], ac=Reading(-800, NOW))
                         recovering = failure.startswith('top_up_')
-                        top_up = SimpleNamespace(temporary_charge_limit=None,
-                            temporary_manual_battery=None,
-                            owned_battery_key=bad if recovering else None)
+                        top_up = SimpleNamespace(owned_battery_key=bad if recovering else None)
                         capacity = replace(assessment(), predicted_final_w=None,
                                            required_reduction_w=2400)
                         received = {}

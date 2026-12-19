@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
 
 class BatteryControlManager:
-    """Handle enable, stop, acknowledgement and status requests from HA entities.
+    """Handle enable, stop and status requests from HA entities.
 
     Saves household choices and delegates individual writes to the executor.
     """
@@ -105,9 +105,6 @@ class BatteryControlManager:
     def discharge_request(self) -> Proposal | None:
         return self._native.discharge_request
 
-    async def async_acknowledge(self, key: str) -> None:
-        await self._native.async_acknowledge(key)
-
     def set_discharge_preference(self, key: str, enabled: bool) -> None:
         if key != CAPACITY_PROTECTION:
             raise ValueError("Unknown battery preference")
@@ -134,7 +131,7 @@ class BatteryControlManager:
         """Relinquish discharge authority; Stop HEMS also releases its own top-up."""
         self._save_enabled(AUTOMATIC_MANAGEMENT, False)
         for key in tuple(self._native.armed):
-            self._native.disarm(key, reason="user_stopped")
+            self._native.disarm(key)
         if include_top_up:
             self.set_top_up(False)
         else:
@@ -169,8 +166,8 @@ class BatteryControlManager:
     def battery_control_status(self) -> str:
         if self._top_up.engaged and not self._capacity_support_planned:
             return self._top_up.status
-        if self._native.needs_reconciliation:
-            return "Check battery settings before restarting HEMS"
+        if self.automatic_enabled and self._native.waiting_for_readbacks:
+            return "Waiting for fresh battery readings"
         if not self._native.active:
             if self.automatic_enabled:
                 return "Waiting for a battery in Self Consumption with fresh readings"
@@ -216,14 +213,14 @@ class BatteryControlManager:
 
     def unit_status(self, key: str) -> str:
         """Explain management authority separately from measured battery operation."""
-        status = self._native.status.get(key, "")
-        if "reconciliation_required" in status:
-            return "Check battery settings before restarting HEMS"
-        if status == "waiting_for_readings":
+        if key not in self._native.armed:
+            return "Monitoring only"
+        state = self._state()
+        if state and any(
+            b.key == key and (b.ac is None or not b.discharge_ready) for b in state.fleet
+        ):
             return "Managed by HEMS · waiting for readings"
-        if key in self._native.armed:
-            return "Managed by HEMS"
-        return "Monitoring only"
+        return "Managed by HEMS"
 
     @property
     def _capacity_support_planned(self) -> bool:

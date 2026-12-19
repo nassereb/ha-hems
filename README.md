@@ -5,6 +5,10 @@ settings. Enable **Automatic management** for load balancing. Enable **Capacity
 protection** to also reduce quarter-hour import peaks. Off-peak top-up has its own
 switch. Marstek handles solar charging directly in Self Consumption.
 
+Version **0.8.2** removes the per-battery acknowledgement buttons. After a
+disconnect or interrupted discharge command, HEMS automatically reassesses
+control once fresh battery readings return.
+
 Version **0.8.1** gives enabled off-peak top-up priority over ordinary discharge
 for the entire charging window, including between charging steps.
 
@@ -63,7 +67,7 @@ limits.
 Release **0.7.18** keeps automatic battery management enabled after external
 battery setting edits and temporary reading loss. Batteries are retried
 when they become available, and HEMS re-evaluates changed settings before issuing
-its next command. Unconfirmed commands still require reconciliation.
+its next command.
 
 Release **0.7.17** removes the redundant **Operating mode** sensor. Use **Battery
 strategy** for the current decision and **Battery management** for its explanation.
@@ -240,12 +244,11 @@ flowchart LR
 These are three different observations. A discharge limit permits power up to
 that limit; measured power tells you how much the battery is actually supplying.
 
-The executor records an intended command before sending it, rechecks conditions,
-and waits for fresh readback. An uncertain command requires reconciliation; it
-is not blindly retried or rolled back. While **Automatic management** is on,
-external battery setting changes keep HEMS enabled. HEMS reads the new settings
-and re-evaluates its plan, correcting managed limits as needed. Turn Automatic
-management off before taking manual control.
+HEMS rechecks conditions just before each command and waits for the battery to
+report the applied limit. If a command goes unconfirmed, HEMS waits 30 seconds
+and makes a new decision from fresh readings. **Automatic management** stays on
+through connection drops and external setting changes. Turn it off before
+taking manual control.
 
 #### Example: a large appliance starts
 
@@ -290,16 +293,13 @@ action.
 **Automatic management and Off-peak battery top-up remember their on/off choices
 across Home Assistant restarts and integration reloads.** Both start off on first
 installation. Previously enabled controls wait for fresh readings and their
-normal checks before resuming; the switches remain on while waiting. Top-up also
-releases existing RS485 overrides and verifies normal operation before following the configured off-peak window,
-power, and charge target. An interrupted native command still requires inspection
-and acknowledgement before automatic management can resume.
+normal checks before resuming. The switches remain on while waiting. Top-up
+also releases existing RS485 overrides and verifies normal operation before
+following the configured off-peak window, power, and charge target.
 
 Turning a switch off cancels its pending resume. **Stop HEMS** saves both off.
 Changing the meter or battery fleet clears these saved choices. While Automatic
-management is on, HEMS retries batteries that were temporarily unavailable and
-waits for missing readings to return. Unconfirmed commands require reconciliation
-before writes can resume.
+management is on, HEMS retries batteries automatically when their readings return.
 
 Stopping HEMS relinquishes its authority. It is not a physical battery shutdown
 and does not promise to undo every previously confirmed native setting.
@@ -598,7 +598,7 @@ does not require deleting its saved configuration or adding it again.
 | Monitoring only | Is Automatic management enabled, and is a battery reporting in Self Consumption? |
 | Meter data stale / waiting | Are the selected meter sensors reporting, and has a usable quarter baseline formed? |
 | Waiting for Self Consumption | Is a battery in Manual or Trade mode? HEMS does not automatically take over those modes for ordinary discharge. |
-| Check battery settings before restarting HEMS | A command is uncertain. Check native settings/readback, then acknowledge the affected battery. |
+| Waiting for fresh battery readings | HEMS will resume automatically when the battery reports its current setting and power. |
 | Peak support cap confirmed, no discharge measured | The cap is accepted; check actual battery power and native operating conditions. |
 | Top-up waiting | Check its time window, fleet state, control entities, and available import headroom. |
 
@@ -645,7 +645,7 @@ python -B -m unittest discover -s tests -v
 ```
 
 Tests cover the planners, appliance-independent battery decisions, reserves, manual settings changes,
-restart reconciliation, Stop HEMS, telemetry normalization/freshness, coordinator
+automatic recovery after a failed write or restart, Stop HEMS, telemetry freshness, coordinator
 wiring, and real control diagnostics. Home Assistant services, storage, and selected
 framework boundaries are stubbed; the tested policy, telemetry, manager, and
 executor code is real.

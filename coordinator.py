@@ -71,7 +71,6 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
         adapter = MarstekServiceAdapter(hass, self.telemetry.marstek)
         self.native = NativeExecutor(
             hass,
-            entry.entry_id,
             adapter,
             self._live_frame,
             self._native_candidate,
@@ -119,10 +118,6 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
         if self._scheduled is not None:
             self._scheduled.cancel()
         self.refresh_snapshot()
-
-    async def async_load_ownership(self) -> None:
-        """Restore real native control records for reconciliation."""
-        await self.native.async_load()
 
     @callback
     def start(self) -> None:

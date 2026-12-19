@@ -47,7 +47,8 @@ class SourceCleanupTests(unittest.TestCase):
         for domain, key in (('switch', 'winter_preservation'),
                             ('number', 'discharge_threshold_w'), ('number', 'discharge_hysteresis_w'),
                             ('number', 'solar_soc_target'), ('switch', 'native_battery_charge'),
-                            ('switch', 'native_battery_capacity')):
+                            ('switch', 'native_battery_capacity'), ('button', 'native_reconcile_battery'),
+                            ('button', 'stop_hems')):
             entity_id = f'{domain}.{key}'
             entities[entity_id] = SimpleNamespace(entity_id=entity_id, config_entry_id='controller',
                                                   platform='hems', domain=domain,
@@ -63,12 +64,12 @@ class SourceCleanupTests(unittest.TestCase):
             remove_retired_sources(hass, entry)
             self.assertEqual(entry.options, {**kept, "discharge_limits": limits})
             self.assertIn("ev_power", old_options)  # Saved options are copied before updating.
-            self.assertEqual(set(entities), {"sensor.car_power", "sensor.hems_grid", "sensor.other", "number.peak_reserve"})
-            self.assertEqual(registry.async_remove.call_count, 7)
+            self.assertEqual(set(entities), {"sensor.car_power", "sensor.hems_grid", "sensor.other", "number.peak_reserve", "button.stop_hems"})
+            self.assertEqual(registry.async_remove.call_count, 8)
             # Repeated setup does not rewrite settings or remove more entities.
             remove_retired_sources(hass, entry)
             hass.config_entries.async_update_entry.assert_called_once()
-            self.assertEqual(registry.async_remove.call_count, 7)
+            self.assertEqual(registry.async_remove.call_count, 8)
 
 
 if __name__ == "__main__":

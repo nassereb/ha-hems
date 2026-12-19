@@ -209,10 +209,6 @@ class OffPeakTopUp:
         managed = self.temporary_charge_limit
         return managed is not None and key == managed[0] and value in managed[1:]
 
-    @property
-    def temporary_manual_battery(self) -> str | None:
-        return self._mode_handover[0] if self._mode_handover is not None else None
-
     def owns_mode_change(self, key: str, value: str | float, context: Context) -> bool:
         handover = self._mode_handover
         return (

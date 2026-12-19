@@ -42,11 +42,7 @@ class LiveControlPipeline:
         if executor.active and frame is not None:
             frame, peak = self._planning_frame(frame, executor, top_up.owned_battery_key)
             self.plan, _ = self._evaluate(frame, executor, options, limits, peak=peak)
-            executor.observe(
-                frame,
-                temporary_charge_limit=top_up.temporary_charge_limit,
-                temporary_manual_battery=top_up.temporary_manual_battery,
-            )
+            executor.observe(frame)
         return LiveControlResult(
             armed=executor.active,
             plan=self.plan if executor.active else None,

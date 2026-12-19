@@ -753,7 +753,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.finish_step(25)
         self.assertEqual(self.units['0'].mode, WorkMode.SELF)
         self.assertFalse(self.top_up.engaged)
-        self.assertIsNone(self.top_up.temporary_manual_battery)
+        self.assertIsNone(self.top_up._mode_handover)
 
     async def test_completed_step_releases_directly_without_manual_or_standby(self):
         await self.charging()
@@ -810,7 +810,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.top_up._owned, '0')
         self.assertEqual(self.top_up.temporary_charge_limit, ('0', 1200, 500))
         self.assertEqual(self.units['0'].max_charge_w, 500)
-        self.assertIsNone(self.top_up.temporary_manual_battery)
+        self.assertIsNone(self.top_up._mode_handover)
         self.assertEqual([data.get('option') for domain, _, data in self.writes if domain == 'select'],
                          ['standby', WorkMode.SELF.value])
         self.report(29)
@@ -1134,7 +1134,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 grid=self.current.grid, counter=Reading(1000, now), fleet=tuple(self.units.values()),
                 executor=self.native)
 
-        self.native = NativeExecutor(self.hass, 'recovery-test', self.top_up._adapter,
+        self.native = NativeExecutor(self.hass, self.top_up._adapter,
             live_frame, lambda frame: self.pipeline.candidate(frame, self.native,
                 top_up_engaged=self.top_up.engaged,
                 top_up_battery=self.top_up.owned_battery_key), Mock())

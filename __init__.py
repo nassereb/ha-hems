@@ -1,7 +1,7 @@
 """Home Assistant entry point for the HEMS integration.
 
-Creates the coordinator, loads command-reconciliation state, registers entity
-platforms, and manages startup/shutdown listeners and active control tasks.
+Creates the coordinator, registers entity platforms, and manages
+startup/shutdown listeners and active control tasks.
 """
 
 from homeassistant.config_entries import ConfigEntry
@@ -22,7 +22,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: HemsConfigEntry) -> None
     remove_retired_sources(hass, entry)
     coordinator = HemsCoordinator(hass, entry)
     entry.runtime_data = coordinator
-    await coordinator.async_load_ownership()
     coordinator.refresh_snapshot()
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     coordinator.start()

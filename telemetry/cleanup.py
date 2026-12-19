@@ -68,5 +68,6 @@ def remove_retired_sources(hass: HomeAssistant, entry: ConfigEntry) -> None:
                 )
             }
             or entity.domain == "switch" and entity.unique_id.startswith(f"{entry.entry_id}_native_")
+            or entity.domain == "button" and entity.unique_id.startswith(f"{entry.entry_id}_native_reconcile_")
         ):
             registry.async_remove(entity.entity_id)
