@@ -392,8 +392,7 @@ class LivePipelineTests(unittest.TestCase):
     def test_result_uses_authority_after_executor_disarms(self):
         self.executor.schedule = Mock(side_effect=lambda frame, candidate: self.executor.armed.clear())
         result = self.pipeline.observe(self.frame(), self.executor, TOP_UP)
-        self.assertFalse(result.armed)
-        self.assertEqual(result.authorized_discharge_w, 0)
+        self.assertEqual(result, LiveControlResult())
 
     def test_retained_site_limit_constrains_dispatch(self):
         self.options["discharge_limits"] = {"site_w": 400}

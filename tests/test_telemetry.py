@@ -267,8 +267,12 @@ class TelemetryTests(unittest.IsolatedAsyncioTestCase):
         with patch('hems.coordinator.dt_util.utcnow', side_effect=lambda: now):
             coordinator.refresh_snapshot()
         self.assertEqual(native.discharge_request, DischargeCommand('battery', 800, peak=True))
-        with patch('hems.control.executor.dt_util.utcnow', side_effect=(now, now, confirmed_at, confirmed_at)):
+        with (
+            patch('hems.control.executor.dt_util.utcnow', side_effect=(now, now, confirmed_at, confirmed_at)),
+            patch.object(coordinator.telemetry, 'read', wraps=coordinator.telemetry.read) as read,
+        ):
             await native._task
+        read.assert_called_once_with(now)
         write.assert_awaited_once()
         self.assertEqual(write.await_args.args, ('number', 'set_value', {'entity_id': cap_entity, 'value': 800}))
         self.assertEqual(native.last_confirmed_w, {'battery': 800})

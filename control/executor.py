@@ -18,6 +18,7 @@ from ..models.battery import (
     DISCHARGE_STOP_TOLERANCE_W,
     IDLE_W,
     UNIT_LIMIT_W,
+    Battery,
     DischargeCommand,
     FleetSnapshot,
     Setting,
@@ -70,6 +71,9 @@ class MarstekServiceAdapter:
         if entity and entity.startswith("number.") and self._hass.services.has_service("number", "set_value"):
             return entity
         return None
+
+    def read_battery(self, key: str, now: datetime) -> Battery | None:
+        return self._telemetry.battery(key, now)
 
     def read_discharge(self, key: str, now: datetime):
         return self._telemetry.discharge_readback(key, now)
@@ -231,7 +235,7 @@ class NativeExecutor:
         if self._closed or self._task is not None:
             raise HomeAssistantError("Battery control is busy")
         now = dt_util.utcnow()
-        unit = next((b for b in self._frame(now).batteries if b.key == key), None)
+        unit = self._adapter.read_battery(key, now)
         if unit is None or unit.ac is None or not unit.ac.is_fresh(now, TOP_UP_MAX_AGE):
             raise HomeAssistantError("Fresh battery power readings are required")
         if unit.mode is not WorkMode.SELF:
@@ -316,7 +320,7 @@ class NativeExecutor:
             async with asyncio.timeout(_READ_TIMEOUT):
                 while True:
                     now = dt_util.utcnow()
-                    unit = next((b for b in self._frame(now).batteries if b.key == key), None)
+                    unit = self._adapter.read_battery(key, now)
                     read = self._adapter.read_discharge(key, now)
                     if (
                         unit is None or unit.ac is None or unit.mode is not WorkMode.SELF

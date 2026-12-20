@@ -17,11 +17,10 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
     from .. import HemsConfigEntry
-    from ..models.battery import DischargeCommand
+    from ..models.battery import BatteryPlan, DischargeCommand
     from ..models.state import HemsState
     from ..telemetry.marstek import MarstekTelemetry
     from .executor import NativeExecutor
-    from .live import LiveControlPipeline
     from .top_up import OffPeakTopUp
 
 
@@ -38,7 +37,6 @@ class BatteryControlManager:
         *,
         telemetry: MarstekTelemetry,
         native: NativeExecutor,
-        live: LiveControlPipeline,
         top_up: OffPeakTopUp,
         refresh: Callable[[], None],
         state: Callable[[], HemsState | None],
@@ -47,7 +45,6 @@ class BatteryControlManager:
         self._entry = entry
         self._telemetry = telemetry
         self._native = native
-        self._live = live
         self._top_up = top_up
         self._refresh = refresh
         self._state = state
@@ -133,15 +130,11 @@ class BatteryControlManager:
             self._refresh()
 
     @property
-    def capacity_control_enabled(self) -> bool:
-        return self._live.capacity_control_enabled(self._native)
-
-    @property
     def battery_strategy_state(self) -> str:
         """Report the current controller decision, including top-up ownership."""
-        if self._capacity_support_planned:
-            return Strategy.CAPACITY.value
-        if self._top_up.engaged:
+        state = self._state()
+        plan = state.live.plan if state is not None else None
+        if self._top_up.engaged and not self._capacity_support_planned(plan):
             if self._top_up.status == "Charging":
                 return "top_up"
             if not self._top_up.enabled or self._top_up.status == "Releasing RS485 control":
@@ -149,13 +142,13 @@ class BatteryControlManager:
             return "waiting"
         if not self._native.active:
             return "inactive"
-        if self._live.plan is None:
-            return "waiting"
-        return self._live.plan.strategy.value
+        return plan.strategy.value if plan is not None else "waiting"
 
     @property
     def battery_control_status(self) -> str:
-        if self._top_up.engaged and not self._capacity_support_planned:
+        state = self._state()
+        plan = state.live.plan if state is not None else None
+        if self._top_up.engaged and not self._capacity_support_planned(plan):
             return self._top_up.status
         if self.automatic_enabled and self._native.waiting_for_readbacks:
             return "Waiting for fresh battery readings"
@@ -167,40 +160,38 @@ class BatteryControlManager:
             return "Monitoring only · automatic management is off"
         if self._native.discharge_request:
             return "Checking a new battery limit"
-        if self._live.plan is None:
+        if state is None or plan is None:
             return "Waiting for battery readings"
-        if TOP_UP_PENDING in self._live.plan.blocked:
+        if TOP_UP_PENDING in plan.blocked:
             return "Holding ordinary discharge until all batteries reach the top-up target"
-        state = self._state()
-        if state and self._live.plan.strategy is not Strategy.CAPACITY and any(
+        if plan.strategy is not Strategy.CAPACITY and any(
             b.mode is not WorkMode.SELF for b in state.fleet if b.mode is not None
         ):
             return "Waiting for all batteries to be in Self Consumption"
-        if self._live.plan.strategy is Strategy.PRESERVE:
+        if plan.strategy is Strategy.PRESERVE:
             return "Saving battery energy · no household demand"
-        if self._live.plan.strategy is Strategy.SELF_CONSUMPTION:
+        if plan.strategy is Strategy.SELF_CONSUMPTION:
             return (
                 "Allowing battery discharge to help supply your home"
-                if any(t.discharge_w for t in self._live.plan.targets)
+                if any(t.discharge_w for t in plan.targets)
                 else "Saving battery energy · reserve reached"
             )
-        if self._live.plan.strategy is Strategy.CAPACITY:
-            fleet = state.fleet if state is not None else ()
+        if plan.strategy is Strategy.CAPACITY:
             confirmed = [
                 unit
-                for unit in fleet
+                for unit in state.fleet
                 if unit.key in self._native.owned_capacity and (unit.max_discharge_w or 0) > 0
             ]
             if any(unit.ac and unit.ac.value > IDLE_W for unit in confirmed):
                 return "Batteries are helping limit quarter-hour import"
             if confirmed:
                 return "Peak support cap confirmed · no discharge measured"
-            if any(t.discharge_w for t in self._live.plan.targets):
+            if any(t.discharge_w for t in plan.targets):
                 return "Peak protection · no battery support confirmed"
             return "Peak protection · no eligible battery energy"
-        return {
-            Strategy.SOLAR: "Leaving solar charging to the batteries",
-        }.get(self._live.plan.strategy, "Waiting for reliable meter and battery readings")
+        if plan.strategy is Strategy.SOLAR:
+            return "Leaving solar charging to the batteries"
+        return "Waiting for reliable meter and battery readings"
 
     def unit_status(self, key: str) -> str:
         """Explain management authority separately from measured battery operation."""
@@ -213,20 +204,20 @@ class BatteryControlManager:
             return "Managed by HEMS · waiting for readings"
         return "Managed by HEMS"
 
-    @property
-    def _capacity_support_planned(self) -> bool:
-        return bool(
-            self._native.active and self._live.plan
-            and self._live.plan.strategy is Strategy.CAPACITY
-            and any(t.discharge_w for t in self._live.plan.targets)
+    def _capacity_support_planned(self, plan: BatteryPlan | None) -> bool:
+        return (
+            self._native.active
+            and plan is not None
+            and plan.strategy is Strategy.CAPACITY
+            and any(t.discharge_w for t in plan.targets)
         )
 
     @property
     def capacity_status(self) -> str:
-        if self.capacity_control_enabled:
-            if self._top_up.engaged:
-                return "Available on other eligible batteries while top-up releases its battery"
-            return "Available to help limit quarter-hour import"
         if not self._entry.options.get(CAPACITY_PROTECTION, True):
             return "Off · quarter-hour monitoring continues"
-        return "Monitoring only · automatic battery control is inactive"
+        if not self._native.active:
+            return "Monitoring only · automatic battery control is inactive"
+        if self._top_up.engaged:
+            return "Available on other eligible batteries while top-up releases its battery"
+        return "Available to help limit quarter-hour import"

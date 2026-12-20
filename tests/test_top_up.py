@@ -1170,8 +1170,11 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 continue
             self.native.arm(key)
 
+        live = None
+
         def evaluate():
-            self.pipeline.observe(live_frame(self.now), self.native, self.top_up)
+            nonlocal live
+            live = self.pipeline.observe(live_frame(self.now), self.native, self.top_up)
             self.current = replace(self.current, native_busy=self.native.busy)
 
         self.on_report = evaluate
@@ -1183,7 +1186,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(self.native._task, 2)
             if expected <= self.native.owned_capacity:
                 break
-        self.assertEqual(self.pipeline.plan.strategy, Strategy.CAPACITY)
+        self.assertEqual(live.plan.strategy, Strategy.CAPACITY)
         self.assertEqual(self.native.owned_capacity, expected)
         commands = [data for _, service, data in self.writes if service == 'set_value'
                     and data['entity_id'].startswith('number.discharge_')]

@@ -28,7 +28,6 @@ class LiveControlPipeline:
         self._options = options
         self._local_tz = local_tz
         self._battery_keys = tuple(battery_keys)
-        self.plan: BatteryPlan | None = None
 
     def observe(
         self,
@@ -38,29 +37,28 @@ class LiveControlPipeline:
     ) -> LiveControlResult:
         options = self._options()
         limits = DischargeLimits.from_options(options)
-        self.plan = None
+        plan = None
         if executor.active and frame is not None:
             can_schedule = executor.prepare(frame)
-            self.plan, candidate = self._evaluate(frame, executor, top_up, options, limits)
+            plan, candidate = self._evaluate(frame, executor, top_up, options, limits)
             if can_schedule and candidate is not None:
                 executor.schedule(frame, candidate)
         return LiveControlResult(
             armed=executor.active,
-            plan=self.plan if executor.active else None,
+            plan=plan if executor.active else None,
             authorized_discharge_w=min(
                 sum(limits.unit_limit(key) for key in executor.armed), limits.site_w
             ),
         )
 
-    def capacity_control_enabled(self, executor: NativeExecutor) -> bool:
-        return bool(executor.active and self._options().get(CAPACITY_PROTECTION, True))
-
     def _evaluate(
         self, frame: FleetSnapshot, executor: NativeExecutor, top_up: OffPeakTopUp,
         options: Mapping[str, Any], limits: DischargeLimits,
     ) -> tuple[BatteryPlan, DischargeCommand | None]:
-        peak = self.capacity_control_enabled(executor) and (
-            frame.capacity_risk in PEAK_RISK or frame.peak_correction_w is not None
+        peak = (
+            executor.active
+            and bool(options.get(CAPACITY_PROTECTION, True))
+            and (frame.capacity_risk in PEAK_RISK or frame.peak_correction_w is not None)
         )
         top_up_battery = top_up.owned_battery_key
         if peak and top_up_battery is not None:

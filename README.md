@@ -84,6 +84,9 @@ For top-up, check the switch's status attribute for the reason it is waiting.
 
 ## Development
 
+Read [How HEMS works internally](ARCHITECTURE.md) for a tour of the code with
+diagrams of measurement, forecasting, and battery control.
+
 Run the tests with Python 3.14.
 
 ```sh

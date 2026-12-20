@@ -12,6 +12,7 @@ from ha_boundaries import home_assistant_boundaries
 from test_pipelines import NOW, UNIT
 from hems.models.battery import BatteryPlan, DischargeCommand, FleetSnapshot, Setting, Strategy, Target, WorkMode
 from hems.models.readings import Reading
+from hems.models.state import LiveControlResult
 from hems.planning.capacity import Risk
 from hems.control.live import LiveControlPipeline
 
@@ -29,7 +30,7 @@ class BatteryControlManagerTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.clock.stop)
         self.entry = SimpleNamespace(options={})
         self.fleet = (UNIT,)
-        self.state = SimpleNamespace(fleet=self.fleet)
+        self.state = SimpleNamespace(fleet=self.fleet, live=LiveControlResult())
         self.frame = FleetSnapshot(now=NOW, batteries=self.fleet, grid=Reading(1000, NOW))
         self.telemetry = SimpleNamespace(names={'battery': 'Battery'})
         self.top_up = SimpleNamespace(enabled=False, engaged=False, owned_battery_key=None, status='Off')
@@ -42,6 +43,9 @@ class BatteryControlManagerTests(unittest.IsolatedAsyncioTestCase):
                                     config_entries=SimpleNamespace(async_update_entry=self.update))
         self.adapter = Mock()
         self.adapter.discharge_entity.side_effect = lambda key: 'number.' + key
+        self.adapter.read_battery.side_effect = lambda key, now: next(
+            (battery for battery in self.frame.batteries if battery.key == key), None,
+        )
         self.adapter.read_discharge.side_effect = lambda key, now: (
             Reading(self.frame.batteries[0].max_discharge_w, self.frame.batteries[0].ac.reported_at)
             if self.frame.batteries[0].ac is not None else None
@@ -50,7 +54,7 @@ class BatteryControlManagerTests(unittest.IsolatedAsyncioTestCase):
         self.live = LiveControlPipeline(local_tz=NOW.tzinfo, options=lambda: self.entry.options)
         self.manager = BatteryControlManager(
             self.hass, self.entry, telemetry=self.telemetry, native=self.native,
-            live=self.live, top_up=self.top_up,
+            top_up=self.top_up,
             refresh=self.refresh, state=lambda: self.state,
         )
 
@@ -71,7 +75,7 @@ class BatteryControlManagerTests(unittest.IsolatedAsyncioTestCase):
         self.top_up.enabled = False
         self.manager = BatteryControlManager(
             self.hass, self.entry, telemetry=self.telemetry, native=self.native,
-            live=self.live, top_up=self.top_up,
+            top_up=self.top_up,
             refresh=self.refresh, state=lambda: self.state,
         )
 
@@ -193,6 +197,9 @@ class BatteryControlManagerTests(unittest.IsolatedAsyncioTestCase):
         self.native.schedule = Mock()
         result = self.live.observe(self.frame, self.native, self.top_up)
         self.assertEqual(result.plan.strategy, Strategy.CAPACITY)
+        self.assertEqual(self.manager.battery_strategy_state, 'waiting')
+        self.state.live = result
+        self.assertEqual(self.manager.battery_strategy_state, 'capacity')
         self.assertEqual(self.native.owned_capacity, set())
         self.native.schedule.assert_called_once_with(
             self.frame, DischargeCommand("battery", 0, peak=True),
@@ -323,7 +330,7 @@ class BatteryControlManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.manager.battery_strategy_state, 'waiting')
         for strategy in (Strategy.PRESERVE, Strategy.SOLAR, Strategy.SELF_CONSUMPTION,
                          Strategy.CAPACITY, Strategy.DEGRADED):
-            self.live.plan = BatteryPlan(strategy)
+            self.state.live = LiveControlResult(armed=True, plan=BatteryPlan(strategy))
             self.assertEqual(self.manager.battery_strategy_state, strategy.value)
         self.manager.stop_automatic()
         # A previous plan must never appear as an active decision after Stop.
@@ -331,7 +338,7 @@ class BatteryControlManagerTests(unittest.IsolatedAsyncioTestCase):
 
     def test_top_up_ownership_takes_priority_over_discharge_strategy(self):
         self.manager.start_automatic()
-        self.live.plan = BatteryPlan(Strategy.SELF_CONSUMPTION)
+        self.state.live = LiveControlResult(armed=True, plan=BatteryPlan(Strategy.SELF_CONSUMPTION))
         self.top_up.engaged = True
         self.top_up.enabled = True
         self.top_up.status = 'Starting top-up'
@@ -348,10 +355,11 @@ class BatteryControlManagerTests(unittest.IsolatedAsyncioTestCase):
         self.manager.start_automatic()
         self.top_up.engaged = True
         self.top_up.status = 'Could not confirm charging stopped; retrying in 30s'
-        self.assertTrue(self.manager.capacity_control_enabled)
         self.assertEqual(self.manager.capacity_status,
                          'Available on other eligible batteries while top-up releases its battery')
-        self.live.plan = BatteryPlan(Strategy.CAPACITY, targets=(Target('other', 10, discharge_w=800),))
+        self.state.live = LiveControlResult(armed=True, plan=BatteryPlan(
+            Strategy.CAPACITY, targets=(Target('other', 10, discharge_w=800),),
+        ))
         self.assertEqual(self.manager.battery_strategy_state, 'capacity')
         self.assertEqual(self.manager.battery_control_status,
                          'Peak protection \u00b7 no battery support confirmed')
@@ -377,7 +385,9 @@ class BatteryControlManagerTests(unittest.IsolatedAsyncioTestCase):
 
     def test_live_status_distinguishes_planned_confirmed_and_measured_peak_support(self):
         self.manager.start_automatic()
-        self.live.plan = BatteryPlan(Strategy.CAPACITY, targets=(Target('battery', 10, discharge_w=500),))
+        self.state.live = LiveControlResult(armed=True, plan=BatteryPlan(
+            Strategy.CAPACITY, targets=(Target('battery', 10, discharge_w=500),),
+        ))
         self.assertEqual(self.manager.battery_control_status,
                          'Peak protection \u00b7 no battery support confirmed')
         self.native.owned_capacity.add('battery')

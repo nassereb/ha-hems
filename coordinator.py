@@ -82,7 +82,7 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
         )
         self.battery_control = BatteryControlManager(
             hass, entry, telemetry=self.telemetry.marstek,
-            native=self.native, live=self.live, top_up=self.top_up,
+            native=self.native, top_up=self.top_up,
             refresh=self._refresh_control,
             state=lambda: self.data,
         )
@@ -106,10 +106,7 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
             return
         self._capacity.configure_target(target)
         self.top_up.configure(top_up_power, target_soc=top_up_target)
-        if self._scheduled is not None:
-            self._scheduled.cancel()
-            self._scheduled = None
-        self.refresh_snapshot()
+        self._refresh_control()
 
     @callback
     def _refresh_control(self) -> None:
