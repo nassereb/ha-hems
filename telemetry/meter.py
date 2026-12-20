@@ -7,15 +7,14 @@ times. Missing, invalid or stale values remain unavailable to the capacity engin
 from collections.abc import Mapping
 from datetime import datetime
 
-from homeassistant.const import ATTR_UNIT_OF_MEASUREMENT
 from homeassistant.core import HomeAssistant, State
 
 from ..const import (
     ENERGY_UNITS, GRID_POWER, IMPORT_ENERGY, METER_MAX_AGE,
     MONTHLY_PEAK, NATIVE_DEMAND, POWER_UNITS, TARIFF_REGISTER,
 )
-from ..models.readings import MeterSnapshot, Reading, scaled_number
-from .marstek import fresh_state
+from ..models.readings import MeterSnapshot, Reading
+from .marstek import fresh_state, read_number
 
 
 class MeterTelemetry:
@@ -35,7 +34,7 @@ class MeterTelemetry:
     def read(self, now: datetime) -> MeterSnapshot:
         tariff = self._state(TARIFF_REGISTER, now)
         return MeterSnapshot(
-            power=self._number(GRID_POWER, POWER_UNITS, now, allow_negative=True),
+            power=self._number(GRID_POWER, POWER_UNITS, now, signed=True),
             imported_energy=self._number(IMPORT_ENERGY, ENERGY_UNITS, now),
             native_demand=self._number(NATIVE_DEMAND, POWER_UNITS, now),
             monthly_peak=self._number(MONTHLY_PEAK, POWER_UNITS, now),
@@ -46,14 +45,6 @@ class MeterTelemetry:
         return fresh_state(self._hass, self._bindings.get(role), now, METER_MAX_AGE)
 
     def _number(
-        self, role: str, units: dict[str, float], now: datetime, *, allow_negative: bool = False
+        self, role: str, units: dict[str, float], now: datetime, *, signed: bool = False
     ) -> Reading[float] | None:
-        if (state := self._state(role, now)) is None:
-            return None
-        value = scaled_number(
-            state.state,
-            state.attributes.get(ATTR_UNIT_OF_MEASUREMENT),
-            units,
-            allow_negative=allow_negative,
-        )
-        return Reading(value, state.last_reported) if value is not None else None
+        return read_number(self._state(role, now), units, signed=signed)

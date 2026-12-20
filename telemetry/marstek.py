@@ -246,6 +246,10 @@ class MarstekTelemetry:
     def batteries(self, now: datetime) -> tuple[Battery, ...]:
         return tuple(self._battery(device, mapping, now) for device, mapping in self._roles.items())
 
+    def battery(self, device: str, now: datetime) -> Battery | None:
+        mapping = self._roles.get(device)
+        return self._battery(device, mapping, now) if mapping is not None else None
+
     def _battery(self, device: str, mapping: dict[str, str], now: datetime) -> Battery:
         def state(key: str) -> State | None:
             return fresh_state(self._hass, mapping.get(key), now, BATTERY_MAX_AGE)

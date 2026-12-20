@@ -215,7 +215,7 @@ class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
     async def test_adapter_allows_matching_temporary_cap_and_restoration(self):
         unit = replace(UNIT, key='0', max_charge_w=500, capabilities=replace(
             UNIT.capabilities, charge_w=NativeRange(0, 2500, 1)))
-        self.telemetry.batteries = lambda now: (unit,)
+        self.telemetry.battery = lambda key, now: unit if key == unit.key else None
         self.hass.states = SimpleNamespace(get=lambda entity: SimpleNamespace(
             state='off', attributes={}, last_reported=NOW))
         await self.adapter.write_top_up('0', CONTROLS, CONTROLS.charge_limit, 'set_value',
@@ -247,7 +247,7 @@ class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_same_mode_handover_requires_bound_fresh_idle_standby_telemetry(self):
         unit = replace(UNIT, key='0', ac=Reading(0, NOW))
-        self.telemetry.batteries = lambda now: (unit,)
+        self.telemetry.battery = lambda key, now: unit if key == unit.key else None
         work = SimpleNamespace(state=WorkMode.SELF.value, attributes={}, last_reported=NOW)
         force = SimpleNamespace(state='standby', attributes={}, last_reported=NOW)
         self.hass.states = SimpleNamespace(get=lambda entity: {
@@ -377,7 +377,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
             names={'0': 'Office', '1': 'Ground Floor', '2': 'Attic'},
             top_up_controls=lambda: self.bindings,
             control_entity=lambda key, setting: f'select.work_{key}',
-            batteries=lambda now: tuple(self.units.values()))
+            battery=lambda key, now: self.units.get(key))
         self.top_up = OffPeakTopUp(self.hass, self.telemetry,
                                    MarstekServiceAdapter(self.hass, self.telemetry),
                                    self.now.tzinfo, Mock(), charge_w=500, target_soc=50)

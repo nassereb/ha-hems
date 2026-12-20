@@ -10,6 +10,8 @@ scheduled command. The executor still verifies the command with fresh readings
 before writing to a battery. Discharge commands carry only the battery, requested
 watts, and whether the command is for peak protection. Top-up uses the saved
 switch setting to resume and the release failure count to manage its alert.
+Top-up commands that require fresh battery readings check only the battery
+being commanded.
 
 Version **0.8.3** simplifies top-up recovery and removes unused controller code.
 

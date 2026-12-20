@@ -108,6 +108,7 @@ class MarstekServiceAdapter:
             (controls.power, "set_value", {"value": charge_w}),
             (controls.mode, "select_option", {"option": "standby"}),
         )
+        invalid_command = "Unsupported or changed Marstek top-up binding"
         current = self._telemetry.top_up_controls().get(key)
         if (
             current is None
@@ -115,83 +116,68 @@ class MarstekServiceAdapter:
             != (controls.control, controls.power, controls.mode, controls.charge_limit)
             or entity == controls.soc_target and current.soc_target != controls.soc_target
         ):
-            raise HomeAssistantError("Unsupported or changed Marstek top-up binding")
-        allowed_soc = False
-        if entity == controls.soc_target and service == "set_value":
+            raise HomeAssistantError(invalid_command)
+
+        handover = handover_context is not None
+        if handover or (entity, service, data) not in allowed:
+            soc_write = entity == controls.soc_target and service == "set_value"
+            limit_write = entity == controls.charge_limit and service == "set_value"
+            if not (handover or soc_write or limit_write):
+                raise HomeAssistantError(invalid_command)
             now = dt_util.utcnow()
-            native = top_up_soc_range(self._hass, controls, now)
-            rs485 = fresh_state(self._hass, controls.control, now, TOP_UP_MAX_AGE)
-            force = fresh_state(self._hass, controls.mode, now, TOP_UP_MAX_AGE)
-            unit = next((b for b in self._telemetry.batteries(now) if b.key == key), None)
-            allowed_soc = (
-                type(goal_soc) is int and 10 <= goal_soc <= 100
-                and data == {"value": goal_soc}
-                and type(data.get("value")) is int
-                and native is not None and native.accepts(goal_soc)
-                and rs485 is not None and rs485.state == "on"
-                and force is not None and force.state == "standby"
-                and unit is not None and unit.mode is WorkMode.SELF
-                and unit.soc is not None and unit.soc < goal_soc
-                and unit.ac is not None and unit.ac.is_fresh(now, TOP_UP_MAX_AGE)
-                and abs(unit.ac.value) <= IDLE_W and unit.max_discharge_w == 0
-                and unit.max_charge_w is not None and 0 < unit.max_charge_w <= charge_w
-            )
-        allowed_handover = False
-        if handover_context is not None:
-            now = dt_util.utcnow()
-            unit = next((b for b in self._telemetry.batteries(now) if b.key == key), None)
-            force = fresh_state(self._hass, controls.mode, now, TOP_UP_MAX_AGE)
-            mode = fresh_state(
-                self._hass, self._telemetry.control_entity(key, Setting.MODE), now, TOP_UP_MAX_AGE
-            )
-            allowed_handover = (
-                entity == self._telemetry.control_entity(key, Setting.MODE)
-                and service == "select_option"
-                and unit is not None
-                and unit.ac is not None
-                and unit.ac.is_fresh(now, TOP_UP_MAX_AGE)
-                and abs(unit.ac.value) <= IDLE_W
-                and unit.max_discharge_w == 0
-                and force is not None
-                and force.state == "standby"
-                # Some firmware needs an explicit same-mode write to release
-                # RS485. Recovery may also leave Manual, but must never enter it.
-                and unit.mode in {WorkMode.SELF, WorkMode.MANUAL}
-                and mode is not None and mode.state == unit.mode.value
-                and data == {"option": WorkMode.SELF.value}
-            )
-        allowed_limit = False
-        if entity == controls.charge_limit and service == "set_value":
-            value = data.get("value")
-            now = dt_util.utcnow()
-            rs485 = fresh_state(self._hass, controls.control, now, TOP_UP_MAX_AGE)
-            unit = next((b for b in self._telemetry.batteries(now) if b.key == key), None)
-            allowed_limit = (
-                type(value) is int
-                and rs485 is not None
-                and rs485.state == "off"
-                and unit is not None
-                and unit.mode is WorkMode.SELF
-                and unit.ac is not None
-                and unit.ac.is_fresh(now, TOP_UP_MAX_AGE)
-                and unit.ac.value >= -IDLE_W
-                and unit.capabilities.charge_w is not None
-                and unit.capabilities.charge_w.accepts(value)
-                and (
-                    0 < value <= charge_w
-                    and restore_from is None
-                    or restore_from == charge_w
-                    and unit.max_charge_w == restore_from
-                    and charge_w < value <= MAX_TOP_UP_POWER_W
+            unit = self._telemetry.battery(key, now)
+            if unit is None or unit.ac is None or not unit.ac.is_fresh(now, TOP_UP_MAX_AGE):
+                raise HomeAssistantError(invalid_command)
+
+            if handover or soc_write:
+                force = fresh_state(self._hass, controls.mode, now, TOP_UP_MAX_AGE)
+                if (
+                    force is None or force.state != "standby"
+                    or not -IDLE_W <= unit.ac.value <= IDLE_W or unit.max_discharge_w != 0
+                ):
+                    raise HomeAssistantError(invalid_command)
+            if not handover:
+                rs485 = fresh_state(self._hass, controls.control, now, TOP_UP_MAX_AGE)
+                if unit.mode is not WorkMode.SELF or rs485 is None or rs485.state != (
+                    "on" if soc_write else "off"
+                ):
+                    raise HomeAssistantError(invalid_command)
+
+            if handover:
+                mode_entity = self._telemetry.control_entity(key, Setting.MODE)
+                mode = fresh_state(self._hass, mode_entity, now, TOP_UP_MAX_AGE)
+                # Some firmware needs an explicit Self Consumption write to release RS485.
+                permitted = (
+                    entity == mode_entity and service == "select_option"
+                    and unit.mode in {WorkMode.SELF, WorkMode.MANUAL}
+                    and mode is not None and mode.state == unit.mode.value
+                    and data == {"option": WorkMode.SELF.value}
                 )
-            )
-        permitted = (
-            allowed_handover
-            if handover_context is not None
-            else (entity, service, data) in allowed or allowed_limit or allowed_soc
-        )
-        if not permitted:
-            raise HomeAssistantError("Unsupported or changed Marstek top-up binding")
+            elif soc_write:
+                native = top_up_soc_range(self._hass, controls, now)
+                permitted = (
+                    type(goal_soc) is int and 10 <= goal_soc <= 100
+                    and data == {"value": goal_soc} and type(data.get("value")) is int
+                    and native is not None and native.accepts(goal_soc)
+                    and unit.soc is not None and unit.soc < goal_soc
+                    and unit.max_charge_w is not None and 0 < unit.max_charge_w <= charge_w
+                )
+            else:
+                value = data.get("value")
+                permitted = (
+                    type(value) is int
+                    and unit.ac.value >= -IDLE_W
+                    and unit.capabilities.charge_w is not None
+                    and unit.capabilities.charge_w.accepts(value)
+                    and (
+                        0 < value <= charge_w and restore_from is None
+                        or restore_from == charge_w and unit.max_charge_w == restore_from
+                        and charge_w < value <= MAX_TOP_UP_POWER_W
+                    )
+                )
+            if not permitted:
+                raise HomeAssistantError(invalid_command)
+
         domain = entity.split(".", 1)[0]
         await self._hass.services.async_call(
             domain,
