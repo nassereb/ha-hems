@@ -4,13 +4,12 @@ Separates observed state from desired targets and proposed setting changes.
 Telemetry, planning and control use these records without HA service payloads.
 """
 
-from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from math import isfinite
 
-from ..planning.capacity import Risk
-from ..const import BATTERY_MAX_AGE, METER_MAX_AGE
+from ..const import BATTERY_MAX_AGE
 from .readings import Reading
 
 UNIT_LIMIT_W = 800
@@ -18,7 +17,6 @@ FLEET_LIMIT_W = 2400
 EMERGENCY_SOC = 10
 IDLE_W = 30
 DISCHARGE_STOP_TOLERANCE_W = 5
-SELF_CONSUMPTION_HEADROOM_W = 200
 
 
 class WorkMode(StrEnum):
@@ -108,79 +106,56 @@ class Battery:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class FleetSnapshot:
-    """Battery, grid and capacity inputs evaluated together for a live decision."""
+    """Battery readbacks for one fleet evaluation."""
 
     now: datetime
     batteries: tuple[Battery, ...] = ()
-    grid: Reading[float] | None = None
-    capacity_risk: Risk = Risk.WAITING
-    reduction_w: float | None = None
-    peak_correction_w: float | None = None  # Signed adjustment to existing peak support.
-    capacity_excluded: frozenset[str] = frozenset()  # E.g. a battery still owned by top-up.
 
 
-def capacity_fleet(s: FleetSnapshot) -> tuple[FleetSnapshot, float]:
-    """Use independently ready batteries and reserve site power for excluded peers.
+@dataclass(frozen=True, slots=True)
+class FleetPower:
+    """AC power reports available for household demand estimation."""
 
-    The measured grid already includes excluded batteries' actual flows. Adding
-    only eligible AC gives a conservative demand estimate without inventing
-    missing AC readings. Unknown peer caps reserve the full native unit ceiling.
-    """
-    eligible = []
-    reserved = 0.0
-
-    def reservation(b: Battery) -> float:
-        cap = b.max_discharge_w
-        ac = b.ac
-        return max(
-            cap if cap is not None and isfinite(cap) and cap >= 0 else UNIT_LIMIT_W,
-            max(0, ac.value) if ac is not None and isfinite(ac.value)
-            and ac.is_fresh(s.now, BATTERY_MAX_AGE) else 0,
-        )
-
-    for b in s.batteries:
-        aligned = (
-            b.ac is not None and isfinite(b.ac.value)
-            and b.ac.is_fresh(s.now, BATTERY_MAX_AGE)
-            and s.grid is not None
-            and s.grid.is_fresh(s.now, METER_MAX_AGE)
-            and abs(b.ac.reported_at - s.grid.reported_at) <= timedelta(seconds=15)
-        )
-        if (
-            b.key not in s.capacity_excluded
-            and aligned and -IDLE_W <= b.ac.value <= UNIT_LIMIT_W
-            and b.discharge_ready
-        ):
-            eligible.append(b)
-        else:
-            reserved += reservation(b)
-    # Each reading can align with the grid while spanning too wide a window
-    # with another battery. Exclude old outliers instead of vetoing the fleet.
-    latest = max((b.ac.reported_at for b in eligible), default=s.now)
-    if s.grid is not None:
-        latest = max(latest, s.grid.reported_at) if eligible else latest
-    aligned_units = []
-    for b in eligible:
-        if latest - b.ac.reported_at <= timedelta(seconds=15):
-            aligned_units.append(b)
-        else:
-            reserved += reservation(b)
-    return replace(s, batteries=tuple(aligned_units)), reserved
+    all: tuple[Reading[float] | None, ...]
+    available: tuple[Reading[float], ...]
+    has_owned_support: bool
 
 
-def underlying_net_demand(s: FleetSnapshot) -> float | None:
-    """Signed grid plus AC battery compensation; keep PV in the net figure."""
-    if s.grid is None or not isfinite(s.grid.value) or not s.grid.is_fresh(s.now, METER_MAX_AGE):
-        return None
-    timestamps = [s.grid.reported_at.astimezone(UTC)]
-    total = s.grid.value
-    for battery in s.batteries:
-        ac = battery.ac
-        if ac is None or not isfinite(ac.value) or not ac.is_fresh(s.now, BATTERY_MAX_AGE):
-            return None
-        timestamps.append(ac.reported_at.astimezone(UTC))
-        total += ac.value
-    return total if max(timestamps) - min(timestamps) <= timedelta(seconds=15) else None
+@dataclass(frozen=True, slots=True)
+class PowerWindow:
+    """Report times usable for a particular power request."""
+
+    start: datetime
+    end: datetime
+
+    def includes(self, reading: Reading[float]) -> bool:
+        return self.start <= reading.reported_at <= self.end
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DischargeGoal:
+    """Aggregate power request and allocation constraints supplied by policy."""
+
+    watts: float
+    increase_budget_w: float
+    reserve: int
+    ordinary_reserve: int
+    strategy: Strategy
+    allow_partial: bool = False
+    reports: PowerWindow | None = None
+    reduce_owned_only: bool = False
+    hold_until_soc: int | None = None
+
+
+def available_discharge_power(unit: Battery, now: datetime) -> Reading[float] | None:
+    """Power from a battery ready to contribute independently."""
+    ac = unit.ac
+    if (
+        unit.discharge_ready and ac is not None and ac.is_fresh(now, BATTERY_MAX_AGE)
+        and -IDLE_W <= ac.value <= UNIT_LIMIT_W
+    ):
+        return ac
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,7 +195,6 @@ class BatteryPlan:
     """
 
     strategy: Strategy
-    net_demand_w: float | None = None
     reserve: int | None = None
     targets: tuple[Target, ...] = ()  # What policy models; never an executable command.
     blocked: tuple[str, ...] = ()

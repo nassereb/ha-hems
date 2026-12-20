@@ -1,26 +1,29 @@
 """Behavioral regression tests for live battery planning."""
 
 import support  # noqa: F401
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from ha_boundaries import home_assistant_boundaries
 from hems.const import CAPACITY_PROTECTION, OFF_PEAK_TOP_UP, TOP_UP_TARGET
 from hems.models.battery import (
-    Battery, Capabilities, FleetSnapshot, NativeRange,
+    Battery, Capabilities, FleetPower, FleetSnapshot, NativeRange, available_discharge_power,
     Strategy, WorkMode,
 )
-from hems.models.readings import Reading
-from hems.planning.live_battery import evaluate_discharge
+from hems.models.readings import MeterSnapshot, Reading
+from hems.planning.household import discharge_goal
+from hems.planning.live_battery import allocate_discharge
 from hems.settings import BatteryPolicy, DischargeLimits
 from hems.planning.capacity import Risk
-from hems.control.live import LiveControlPipeline
 from hems.models.battery import DischargeCommand
 from hems.models.state import LiveControlResult
 from hems.planning.capacity import CapacityAssessment, EnergyEvidence, EnergySource, quarter_at
 
+with home_assistant_boundaries():
+    from hems.control.fleet import FleetBMS
 NOW = datetime(2026, 12, 11, 12, 5, tzinfo=UTC)
 UNIT = Battery(
     key="battery", soc=90, ac=Reading(0.0, NOW), mode=WorkMode.SELF,
@@ -30,11 +33,91 @@ UNIT = Battery(
         charge_w=NativeRange(0, 800, 1),
     ),
 )
-FRAME = FleetSnapshot(
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DischargeScenario:
+    now: datetime
+    batteries: tuple[Battery, ...]
+    grid: Reading[float] | None = None
+    counter: Reading[float] | None = Reading(1000, NOW)
+    capacity_risk: Risk = Risk.WAITING
+    reduction_w: float | None = None
+    peak_correction_w: float | None = None
+    capacity: CapacityAssessment | None = None
+
+    def request(self, power, options, local_tz=UTC):
+        capacity = self.capacity
+        if capacity is None:
+            capacity = assessment(self.capacity_risk, predicted=None)
+            capacity = replace(
+                capacity, quarter=quarter_at(self.now), required_reduction_w=self.reduction_w,
+                evidence=replace(capacity.evidence, as_of=self.now),
+            )
+        if self.peak_correction_w is not None:
+            capacity = replace(
+                capacity, remaining_s=940, predicted_final_w=capacity.target_w + self.peak_correction_w,
+            )
+        meter = MeterSnapshot(self.grid, self.counter, None, None, None)
+        return discharge_goal(self.now, meter, capacity, power, options, local_tz)
+
+
+FRAME = DischargeScenario(
     now=NOW, batteries=(UNIT,), grid=Reading(3000.0, NOW),
     capacity_risk=Risk.AT_RISK, reduction_w=500,
 )
 ARMED = {"battery"}
+PEAK_RISK = {Risk.AT_RISK, Risk.UNAVOIDABLE}
+
+
+def evaluate_discharge(frame, armed, limits, policy, *, peak, owned_capacity=frozenset()):
+    snapshot = FleetSnapshot(now=frame.now, batteries=frame.batteries)
+    power = FleetPower(
+        tuple(b.ac for b in frame.batteries),
+        tuple(ac for b in frame.batteries if (ac := available_discharge_power(b, frame.now)) is not None),
+        bool(owned_capacity),
+    )
+    goal = frame.request(power, {
+        CAPACITY_PROTECTION: peak,
+        "peak_soc_reserve": policy.peak_soc_reserve,
+        "emergency_soc_reserve": policy.emergency_soc_reserve,
+    })
+    return allocate_discharge(snapshot, armed, limits, goal, owned_capacity=owned_capacity)
+
+
+class DischargeHarness:
+    """Run the actual fleet dispatch with household scenario inputs and fake executors."""
+
+    def __init__(self, *, options, local_tz, battery_keys=()):
+        self.options = options
+        self.local_tz = local_tz
+        with patch("hems.control.fleet.MarstekTelemetry", return_value=SimpleNamespace(
+            names=dict.fromkeys(battery_keys),
+        )):
+            self.fleet = FleetBMS(
+                SimpleNamespace(), SimpleNamespace(options=options()), recheck_discharge=Mock(),
+                changed=Mock(), refresh=Mock(),
+            )
+
+    def frame(self, *, now, capacity, grid, counter, fleet, executor):
+        return DischargeScenario(now=now, batteries=fleet, grid=grid, counter=counter, capacity=capacity)
+
+    def setup(self, scenario, executor, top_up):
+        self.fleet._native = executor
+        self.fleet._top_up = top_up
+        self.fleet._entry.options = self.options()
+        return self.fleet._fleet_snapshot(scenario.now, scenario.batteries)
+
+    def observe(self, frame, executor, top_up):
+        if frame is None:
+            frame = DischargeScenario(now=NOW, batteries=())
+        snapshot = self.setup(frame, executor, top_up)
+        goal = frame.request(self.fleet._power(snapshot), self.options(), self.local_tz) if executor.active else None
+        return self.fleet._observe_discharge(snapshot, goal)
+
+    def candidate(self, frame, executor, top_up):
+        snapshot = self.setup(frame, executor, top_up)
+        self.fleet._recheck_discharge = lambda now, power: frame.request(power, self.options(), self.local_tz)
+        return self.fleet._candidate(snapshot)
 
 
 class ExistingPolicyTests(unittest.TestCase):
@@ -95,7 +178,7 @@ TOP_UP = SimpleNamespace(engaged=False, owned_battery_key=None)
 class LivePipelineTests(unittest.TestCase):
     def setUp(self):
         self.options = {}
-        self.pipeline = LiveControlPipeline(local_tz=UTC, options=lambda: self.options)
+        self.pipeline = DischargeHarness(local_tz=UTC, options=lambda: self.options)
         self.executor = executor()
 
     def frame(self, **overrides):
@@ -131,13 +214,13 @@ class LivePipelineTests(unittest.TestCase):
 
     def test_unavailable_battery_keeps_the_hold_without_preventing_a_stop(self):
         self.options.update({OFF_PEAK_TOP_UP: True, TOP_UP_TARGET: 47})
-        self.pipeline = LiveControlPipeline(
+        self.pipeline = DischargeHarness(
             local_tz=UTC, options=lambda: self.options, battery_keys=("battery", "missing"),
         )
         for soc in (90, None):
             with self.subTest(soc=soc):
                 frame = self.top_up_frame(replace(UNIT, soc=soc, max_discharge_w=500))
-                frame = replace(frame, grid=None, capacity_risk=Risk.STALE)
+                frame = replace(frame, grid=None)
                 self.assertEqual(self.pipeline.candidate(frame, self.executor, TOP_UP),
                                  DischargeCommand("battery", 0))
 
@@ -154,7 +237,7 @@ class LivePipelineTests(unittest.TestCase):
 
     def test_top_up_hold_follows_the_local_window_and_latest_settings(self):
         self.options.update({OFF_PEAK_TOP_UP: True, TOP_UP_TARGET: 47})
-        self.pipeline = LiveControlPipeline(
+        self.pipeline = DischargeHarness(
             local_tz=timezone(timedelta(hours=1)), options=lambda: self.options,
         )
         unit = replace(UNIT, soc=41)
@@ -192,7 +275,7 @@ class LivePipelineTests(unittest.TestCase):
 
     def test_one_evaluation_provides_the_display_plan_and_the_queued_command(self):
         frame = self.frame()
-        with patch("hems.control.live.evaluate_discharge", wraps=evaluate_discharge) as evaluate:
+        with patch("hems.control.fleet.allocate_discharge", wraps=allocate_discharge) as evaluate:
             result = self.pipeline.observe(frame, self.executor, TOP_UP)
         evaluate.assert_called_once()
         self.assertTrue(result.armed)
@@ -250,8 +333,8 @@ class LivePipelineTests(unittest.TestCase):
         for overrides in cases:
             with self.subTest(overrides=overrides):
                 frame = self.frame(**overrides)
-                self.pipeline.observe(frame, self.executor, TOP_UP)
-                self.assertIn(frame.capacity_risk, {Risk.STALE, Risk.WAITING})
+                result = self.pipeline.observe(frame, self.executor, TOP_UP)
+                self.assertEqual(result.plan.strategy, Strategy.DEGRADED)
                 self.assertIsNone(self.pipeline.candidate(frame, self.executor, TOP_UP))
 
     def test_ordinary_discharge_uses_total_demand_while_forecast_is_within_target(self):
@@ -266,14 +349,15 @@ class LivePipelineTests(unittest.TestCase):
             )
             result = self.pipeline.observe(frame, self.executor, TOP_UP)
             self.assertEqual(result.plan.strategy, Strategy.SELF_CONSUMPTION)
-        self.assertEqual(result.plan.net_demand_w, 2778)
+        snapshot = self.pipeline.setup(frame, self.executor, TOP_UP)
+        self.assertEqual(frame.request(self.pipeline.fleet._power(snapshot), self.options).watts, 2978)
         self.assertEqual(result.plan.strategy, Strategy.SELF_CONSUMPTION)
         self.assertEqual(self.pipeline.candidate(frame, self.executor, TOP_UP),
             DischargeCommand("battery", 800))
 
     def test_self_consumption_dispatches_and_keeps_fleet_headroom_at_zero_grid_import(self):
         keys = ('high', 'middle', 'low')
-        self.pipeline = LiveControlPipeline(local_tz=UTC, options=lambda: self.options)
+        self.pipeline = DischargeHarness(local_tz=UTC, options=lambda: self.options)
         self.executor = executor(keys)
         fleet = tuple(replace(UNIT, key=key, soc=soc) for key, soc in zip(keys, (95, 90, 85)))
 
@@ -382,11 +466,12 @@ class LivePipelineTests(unittest.TestCase):
 
     def test_peak_support_is_retained_within_target_only_when_owned(self):
         within = assessment(Risk.WITHIN_TARGET, predicted=2400)
-        self.assertIsNone(self.frame(capacity=within).peak_correction_w)
+        self.assertEqual(self.pipeline.observe(self.frame(capacity=within), self.executor, TOP_UP)
+                         .plan.strategy, Strategy.SELF_CONSUMPTION)
         self.executor.owned_capacity.add("battery")
         frame = self.frame(capacity=within)
-        self.assertLess(frame.peak_correction_w, 0)
-        self.pipeline.observe(frame, self.executor, TOP_UP)
+        self.assertEqual(self.pipeline.observe(frame, self.executor, TOP_UP).plan.strategy,
+                         Strategy.CAPACITY)
         self.assertIsNone(self.pipeline.candidate(frame, self.executor, TOP_UP))
 
     def test_result_uses_authority_after_executor_disarms(self):
@@ -408,7 +493,7 @@ class LivePipelineTests(unittest.TestCase):
                         keys = tuple(f'unit_{index}' for index in range(size))
                         bad = keys[bad_index]
                         limits = {"unit_w": dict.fromkeys(keys, 400)}
-                        pipeline = LiveControlPipeline(
+                        pipeline = DischargeHarness(
                             local_tz=UTC, options=lambda: {"discharge_limits": limits}, battery_keys=keys)
                         native = executor(keys)
                         fleet = {key: replace(UNIT, key=key) for key in keys}
@@ -450,7 +535,7 @@ class LivePipelineTests(unittest.TestCase):
     def test_partial_capacity_preserves_unit_reserves_cutoffs_and_site_ceiling(self):
         keys = ('offline', 'small', 'low_soc', 'cutoff', 'other')
         limits = {"site_w": 1300, "unit_w": {"small": 450}}
-        pipeline = LiveControlPipeline(
+        pipeline = DischargeHarness(
             local_tz=UTC, options=lambda: {"discharge_limits": limits}, battery_keys=keys)
         native = executor(keys)
         fleet = {
@@ -480,7 +565,7 @@ class LivePipelineTests(unittest.TestCase):
         self.assertEqual(sum(received.values()) + 800, 1300)
 
     def test_capacity_accounts_for_configured_battery_missing_from_telemetry(self):
-        pipeline = LiveControlPipeline(
+        pipeline = DischargeHarness(
             local_tz=UTC, options=lambda: {"discharge_limits": {"site_w": 1300}},
             battery_keys=("battery", "missing"))
         frame = pipeline.frame(now=NOW, capacity=replace(assessment(), predicted_final_w=None),
@@ -492,7 +577,7 @@ class LivePipelineTests(unittest.TestCase):
 
     def test_unaligned_battery_does_not_veto_fresh_capacity_peers(self):
         keys = ('old', 'fresh', 'other')
-        pipeline = LiveControlPipeline(local_tz=UTC, options=lambda: {}, battery_keys=keys)
+        pipeline = DischargeHarness(local_tz=UTC, options=lambda: {}, battery_keys=keys)
         native = executor(keys)
         fleet = (replace(UNIT, key='old', ac=Reading(0, NOW - timedelta(seconds=24))),
                  replace(UNIT, key='fresh'), replace(UNIT, key='other'))

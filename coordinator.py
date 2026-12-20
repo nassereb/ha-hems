@@ -1,16 +1,13 @@
 """Connect source readings, capacity forecasts, battery control and HA state.
 
-Coordinates each evaluation and publishes HemsState to entities. Native commands
-re-enter through fresh telemetry checks rather than relying on a cached display.
+Coordinates each household evaluation and publishes HemsState to entities.
 """
 
 import logging
 from asyncio import Handle
-from collections import deque
 from collections.abc import Callable
-from dataclasses import replace
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
@@ -18,35 +15,27 @@ from homeassistant.helpers.event import async_track_state_change_event, async_tr
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from .models.battery import (
-    Battery,
-    FleetSnapshot,
-    Setting,
-)
-from .planning.capacity import CapacityAssessment, CapacityEngine, Risk
 from .const import (
+    CAPACITY_PROTECTION,
     CAPACITY_TARGET,
     DEFAULT_CAPACITY_TARGET_W,
     DOMAIN,
     RECONCILE_INTERVAL,
-    TOP_UP_POWER,
-    TOP_UP_TARGET,
 )
-from .telemetry.collector import HemsTelemetry
-from .telemetry.marstek import NativeSettingChange
-from .models.telemetry import TelemetrySnapshot
-from .control.executor import MarstekServiceAdapter, NativeExecutor
-from .control.manager import BatteryControlManager
-from .control.live import LiveControlPipeline
+from .control.fleet import FleetBMS
+from .models.battery import DischargeGoal, FleetPower
 from .models.state import HemsState
-from .settings import NUMBERS, BatteryPolicy, number_value
-from .control.top_up import OffPeakTopUp, TopUpFrame
+from .planning.charging import ChargeInputs, ChargingPolicy
+from .planning.capacity import CapacityEngine, Risk
+from .planning.household import discharge_goal
+from .settings import BatteryPolicy, update_number
+from .telemetry.loads import HouseholdTelemetry
+from .telemetry.meter import MeterTelemetry
 
 if TYPE_CHECKING:
     from . import HemsConfigEntry
 
 _LOGGER = logging.getLogger(__name__)
-_RECENT_NATIVE_CHANGES = 8
 
 
 class HemsCoordinator(DataUpdateCoordinator[HemsState]):
@@ -58,55 +47,59 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
 
     def __init__(self, hass: HomeAssistant, entry: HemsConfigEntry) -> None:
         super().__init__(hass, _LOGGER, config_entry=entry, name=DOMAIN, always_update=False)
-        local_tz = ZoneInfo(hass.config.time_zone)
+        self._local_tz = ZoneInfo(hass.config.time_zone)
         self._capacity = CapacityEngine(
             target_w=float(entry.options.get(CAPACITY_TARGET, DEFAULT_CAPACITY_TARGET_W)),
         )
-        self.telemetry = HemsTelemetry(hass, entry.data, entry.options)
-        self.live = LiveControlPipeline(
-            options=lambda: self.config_entry.options, local_tz=local_tz,
-            battery_keys=self.telemetry.marstek.names,
-        )
-        adapter = MarstekServiceAdapter(hass, self.telemetry.marstek)
-        self.native = NativeExecutor(
-            hass,
-            adapter,
-            self._live_frame,
-            self._native_candidate,
-            self._queue_refresh,
-        )
-        self.top_up = OffPeakTopUp(
-            hass, self.telemetry.marstek, adapter, local_tz, self._queue_refresh,
-            charge_w=number_value(entry.options, TOP_UP_POWER),
-            target_soc=number_value(entry.options, TOP_UP_TARGET),
-        )
-        self.battery_control = BatteryControlManager(
-            hass, entry, telemetry=self.telemetry.marstek,
-            native=self.native, top_up=self.top_up,
-            refresh=self._refresh_control,
-            state=lambda: self.data,
+        self._meter = MeterTelemetry(hass, entry.data)
+        self._household = HouseholdTelemetry(hass, entry.options)
+        self._charging = ChargingPolicy(self._local_tz)
+        self.fleet = FleetBMS(
+            hass, entry, recheck_discharge=self._recheck_discharge,
+            changed=self._queue_refresh, refresh=self._refresh_control,
         )
         self._last_success: datetime | None = None
-        self.last_battery_readbacks: dict[str, Battery] = {}
-        self._native_setting_changes: deque[NativeSettingChange] = deque(
-            maxlen=_RECENT_NATIVE_CHANGES
-        )
         self._unsubscribers: tuple[Callable[[], None], ...] = ()
         self._scheduled: Handle | None = None
         self._stopped = False
 
     @callback
-    def update_options(self, options: dict[str, Any]) -> None:
-        """Validate and apply HEMS policy options without reloading."""
-        BatteryPolicy.from_options(options)
-        target = number_value(options, CAPACITY_TARGET)
-        top_up_power = NUMBERS[TOP_UP_POWER].validate(number_value(options, TOP_UP_POWER))
-        top_up_target = NUMBERS[TOP_UP_TARGET].validate(number_value(options, TOP_UP_TARGET))
+    def set_capacity_target(self, watts: float) -> None:
+        """Update the household import target without resetting energy evidence."""
+        options = update_number(self.config_entry.options, CAPACITY_TARGET, watts)
         if not self.hass.config_entries.async_update_entry(self.config_entry, options=options):
             return
-        self._capacity.configure_target(target)
-        self.top_up.configure(top_up_power, target_soc=top_up_target)
+        self._capacity.configure_target(options[CAPACITY_TARGET])
         self._refresh_control()
+
+    @callback
+    def set_discharge_preference(self, key: str, enabled: bool) -> None:
+        if key != CAPACITY_PROTECTION:
+            raise ValueError("Unknown battery preference")
+        self.hass.config_entries.async_update_entry(
+            self.config_entry, options={**self.config_entry.options, key: enabled}
+        )
+        self._refresh_control()
+
+    @property
+    def peak_reserve(self) -> int:
+        return BatteryPolicy.from_options(self.config_entry.options).peak_soc_reserve
+
+    @property
+    def top_up_status(self) -> str:
+        if self.fleet.waiting_for_charge_request:
+            return self._charging.waiting_reason or "Waiting for off-peak charging"
+        return self.fleet.top_up_status
+
+    @property
+    def capacity_status(self) -> str:
+        if not self.config_entry.options.get(CAPACITY_PROTECTION, True):
+            return "Off · quarter-hour monitoring continues"
+        if not self.fleet.discharge_active:
+            return "Monitoring only · automatic battery control is inactive"
+        if self.fleet.top_up_engaged:
+            return "Available on other eligible batteries while top-up releases its battery"
+        return "Available to help limit quarter-hour import"
 
     @callback
     def _refresh_control(self) -> None:
@@ -121,9 +114,10 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
         self._unsubscribers = (
             async_track_state_change_event(
                 self.hass,
-                self.telemetry.entity_ids,
+                self._meter.entity_ids | self._household.entity_ids,
                 self._source_changed,
             ),
+            async_track_state_change_event(self.hass, self.fleet.entity_ids, self._battery_changed),
             async_track_time_interval(self.hass, self._reconcile, RECONCILE_INTERVAL),
         )
         self.refresh_snapshot()
@@ -132,8 +126,7 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
     def stop(self) -> None:
         """Unsubscribe and cancel any deferred refresh."""
         self._stopped = True
-        self.top_up.close()
-        self.native.close()
+        self.fleet.close()
         for unsubscribe in self._unsubscribers:
             unsubscribe()
         self._unsubscribers = ()
@@ -141,22 +134,17 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
             self._scheduled.cancel()
             self._scheduled = None
 
+    async def async_stop(self) -> None:
+        self.stop()
+        await self.fleet.async_close()
+
     @callback
-    def _source_changed(self, event: Event[EventStateChangedData]) -> None:
-        data = event.data
-        if change := self.telemetry.marstek.setting_change(
-            data["entity_id"], data["old_state"], data["new_state"]
-        ):
-            if (
-                change.setting == Setting.CHARGE_W
-                and event.context.user_id is None
-                and self.top_up.owns_limit_change(change.battery, change.current)
-            ) or (
-                change.setting == Setting.MODE
-                and self.top_up.owns_mode_change(change.battery, change.current, event.context)
-            ) or self.native.observed_change(change, event.context):
-                change = replace(change, source="hems_command_observed_not_confirmed")
-            self._native_setting_changes.append(change)
+    def _source_changed(self, _event: Event[EventStateChangedData]) -> None:
+        self._queue_refresh()
+
+    @callback
+    def _battery_changed(self, event: Event[EventStateChangedData]) -> None:
+        self.fleet.source_changed(event)
         self._queue_refresh()
 
     @callback
@@ -173,8 +161,7 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
         """Publish the latest normalized measurements and indicate stale inputs."""
         self._scheduled = None
         now = dt_util.utcnow()
-        snapshot = self.telemetry.read(now)
-        meter = snapshot.meter
+        meter = self._meter.read(now)
         assessment = self._capacity.observe(now, meter)
         if all((meter.power, assessment.evidence)) and assessment.risk in {
             Risk.WITHIN_TARGET,
@@ -194,42 +181,28 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
                 if assessment.predicted_final_w is not None
                 else "unknown",
             )
-        loads = snapshot.appliances
-        fleet = snapshot.fleet
-        for battery in fleet:
-            if battery.ac is not None and battery.soc is not None and battery.mode is not None:
-                self.last_battery_readbacks[battery.key] = battery
-        pv = snapshot.measured_pv
-        if not self._stopped:
-            self.battery_control.resume_saved_controls()
-        live = self.live.observe(
-            self._prepare_live_frame(snapshot, assessment) if self.native.active else None,
-            self.native, self.top_up,
+        loads = self._household.read(now)
+        pv = self._household.solar(now)
+        fleet = self.fleet.observe(
+            now,
+            discharge=lambda power: discharge_goal(
+                now, meter, assessment, power, self.config_entry.options, self._local_tz,
+            ),
+            charge=lambda activity: self._charging.observe(
+                ChargeInputs(now, meter.power, assessment, activity),
+            ),
         )
-        self.top_up.observe(TopUpFrame(now, fleet, meter.power, assessment, self.native.busy))
         data = HemsState(
-            meter=meter, capacity=assessment, live=live,
-            appliances=loads, fleet=fleet, measured_pv=pv, evaluated_at=now,
+            meter=meter, capacity=assessment, live=fleet.live,
+            appliances=loads, fleet=fleet.batteries, measured_pv=pv, evaluated_at=now,
             last_success=self._last_success,
-            native_setting_changes=tuple(self._native_setting_changes),
+            native_setting_changes=fleet.native_setting_changes,
         )
         if self.data != data:
             self.async_set_updated_data(data)
 
-    def _live_frame(self, now: datetime) -> FleetSnapshot:
-        """Read fresh entities on every executor precheck, not the published snapshot."""
+    def _recheck_discharge(self, now: datetime, power: FleetPower) -> DischargeGoal:
         capacity = self.data.capacity if self.data else None
-        return self._prepare_live_frame(self.telemetry.read(now), capacity)
-
-    def _prepare_live_frame(
-        self, snapshot: TelemetrySnapshot, capacity: CapacityAssessment | None
-    ) -> FleetSnapshot:
-        return self.live.frame(
-            now=snapshot.observed_at, capacity=capacity,
-            grid=snapshot.meter.power, counter=snapshot.meter.imported_energy,
-            fleet=snapshot.fleet,
-            executor=self.native,
+        return discharge_goal(
+            now, self._meter.read(now), capacity, power, self.config_entry.options, self._local_tz,
         )
-
-    def _native_candidate(self, frame: FleetSnapshot):
-        return self.live.candidate(frame, self.native, self.top_up)

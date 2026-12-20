@@ -24,12 +24,12 @@ from ..models.battery import (
     Setting,
     WorkMode,
 )
+from ..telemetry.entities import fresh_state
 from ..telemetry.marstek import (
     TOP_UP_MAX_AGE,
     MarstekTelemetry,
     NativeSettingChange,
     TopUpControls,
-    fresh_state,
     top_up_soc_range,
 )
 from ..const import DEFAULT_TOP_UP_POWER_W, MAX_TOP_UP_POWER_W, TOP_UP_POWER
@@ -298,7 +298,7 @@ class NativeExecutor:
         attempted = False
         try:
             # Home Assistant starts tasks eagerly. Let schedule() store the task
-            # and the coordinator publish capacity before running the prechecks.
+            # and HEMS publish the household assessment before running the prechecks.
             await asyncio.sleep(0)
             now = dt_util.utcnow()
             s = self._frame(now)

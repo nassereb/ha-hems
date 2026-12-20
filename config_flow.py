@@ -36,11 +36,10 @@ from .const import (
     POWER_UNITS,
     TARIFF_REGISTER,
 )
-from .telemetry.loads import LOAD_SOURCES, LOAD_SUGGESTIONS
+from .telemetry.loads import LOAD_SOURCES, LOAD_SUGGESTIONS, MEASURED_PV
 from .telemetry.marstek import (
     BATTERY_DEVICES,
     MARSTEK,
-    MEASURED_PV,
     discover_devices,
     has_battery_bindings,
 )

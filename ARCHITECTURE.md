@@ -20,6 +20,27 @@ because HEMS temporarily takes RS485 control of one battery and must verify
 the handoff before another charge can start. Most of the charging code deals
 with this handoff, interrupted writes, and changing conditions during a step.
 
+[FleetBMS](control/fleet.py) owns the configured batteries, allocates power,
+coordinates charging with discharge, and verifies writes through Marstek.
+Household policy owns grid readings, the quarter-hour forecast, and off-peak
+scheduling. It sends a fleet-wide discharge request and charging permission.
+The fleet supplies battery power reports and charge activity for those decisions.
+
+```mermaid
+flowchart LR
+    subgraph HEMS["Household control"]
+        Meter["Grid meter"] --> Forecast["Quarter-hour forecast"]
+        Meter --> Policy["Discharge and charging policy"]
+        Forecast --> Policy
+        Settings["Household settings"] --> Policy
+    end
+    Policy -->|"Discharge target and charge permission"| Fleet["FleetBMS"]
+    Fleet -->|"Battery power reports and charge activity"| Policy
+    Fleet --> Allocator["Allocate power and sequence charge steps"]
+    Allocator --> Adapter["Marstek adapter"]
+    Adapter <-->|"Commands and readbacks"| Batteries["Venus batteries"]
+```
+
 - [Follow one evaluation](#follow-one-evaluation) to see how measurements reach the dashboard.
 - [Follow a discharge command](#follow-a-discharge-command) to see how a plan becomes a verified setting.
 - [Follow an off-peak charge](#follow-an-off-peak-charge) to see how HEMS starts, supervises, and releases charging.
@@ -46,16 +67,24 @@ top-up while monitoring continues.
 
 | Action | What changes inside HEMS |
 | --- | --- |
-| Enable **Automatic management** | `BatteryControlManager` asks the executor to arm ready batteries. Arming requires fresh battery power and charge readings, Self Consumption mode, a range that supports a 0 W cap, and a verified write binding. The manager saves the switch as on once at least one battery is armed and retries other batteries as readings return. |
+| Enable **Automatic management** | The fleet asks the executor to arm ready batteries. Arming requires fresh battery power and charge readings, Self Consumption mode, a range that supports a 0 W cap, and a verified write binding. The fleet saves the switch as on once at least one battery is armed and retries other batteries as readings return. |
 | Set **Capacity protection** | The preference defaults to on. It affects discharge planning only while the executor has armed batteries. The capacity forecast runs independently of this preference. |
-| Enable **Off-peak battery top-up** | `OffPeakTopUp` checks for the three batteries' RS485 controls. The manager saves the separate enable choice. Starting a charge has additional checks, including a usable **Charge to SOC** entity. |
-| Edit a HEMS number | [number.py](number.py) validates the edit through `settings.py`. The coordinator saves the option and refreshes the policy without reloading. The quarter-hour target can change without losing the energy measured so far. |
+| Enable **Off-peak battery top-up** | The fleet saves the separate enable choice after `TopUpController` checks for the three batteries' RS485 controls. Starting a charge has additional checks, including a usable **Charge to SOC** entity. |
+| Edit a HEMS number | [number.py](number.py) sends battery targets and reserves to the fleet. The coordinator handles the quarter-hour target, which can change without losing the energy measured so far. Both apply settings without reloading. |
 | Change meter bindings or battery selection | The config flow reloads with the new bindings and saves both controls as off. |
 
 Turning on a battery control requires a direct Home Assistant administrator
 action. The saved automatic-management and top-up choices survive a restart or
-reload. The manager resumes them through their normal readiness checks. Turning
+reload. The fleet resumes them through their normal readiness checks. Turning
 off Automatic management alone leaves the separate top-up setting in effect.
+
+For example, the code can set `fleet.set_number(TOP_UP_TARGET, 50)` and call
+`fleet.enable_top_up()` to charge toward 50% off-peak. The fleet works on the
+lowest-charged eligible battery first. `fleet.resume_self_consumption()` stops
+top-up and verifies the handoff of any battery HEMS was charging. The internal
+`fleet.set_max_discharge(1000)` command sets a combined 1,000 W ceiling for
+automatic discharge. Lower installation and per-battery limits still apply.
+`fleet.start_automatic()` manages batteries already in Self Consumption.
 
 ## Follow one evaluation
 
@@ -69,21 +98,27 @@ Assistant state machine. Hardware polling belongs to the source integrations.
 sequenceDiagram
     participant HA as Home Assistant
     participant C as HemsCoordinator
-    participant T as HemsTelemetry
+    participant T as MeterTelemetry
     participant F as CapacityEngine
-    participant L as LiveControlPipeline
-    participant U as OffPeakTopUp
+    participant B as FleetBMS
+    participant P as Household policy
     HA->>C: Selected entity changes or five-second timer fires
     C->>C: Coalesce refresh requests
     C->>T: read(now)
     T->>HA: Read current states and source report times
-    T-->>C: TelemetrySnapshot
+    T-->>C: MeterSnapshot
     C->>F: observe(now, meter)
     F-->>C: CapacityAssessment
-    C->>C: Resume saved controls where ready
-    C->>L: Observe fleet and capacity when discharge is armed
-    L-->>C: LiveControlResult, with a write queued if eligible
-    C->>U: Observe fleet, capacity, and executor activity
+    C->>B: Evaluate with household policy callbacks
+    B->>HA: Read configured batteries
+    B->>B: Resume saved controls where ready
+    B->>P: Supply fleet power reports
+    P-->>B: DischargeGoal
+    B->>B: Allocate discharge and queue an eligible write
+    B->>P: Supply charge activity
+    P-->>B: ChargePermission
+    B->>B: Apply charge permission and supervise handoff
+    B-->>C: FleetObservation
     C->>HA: Publish HemsState to subscribed entities
 ```
 
@@ -92,9 +127,11 @@ sequenceDiagram
 | Record | What it represents |
 | --- | --- |
 | `Reading[T]` | A value and its source's `last_reported` timestamp. A repeated value can still be fresh. |
-| `TelemetrySnapshot` | One collection of meter, battery, solar, and appliance inputs. Each timed reading retains its own report time. |
+| `FleetObservation` | The current battery readings, discharge plan, and recent native setting changes. |
 | `CapacityAssessment` | The current quarter's energy evidence, risk, projected import, and available budget. |
-| `FleetSnapshot` | The grid, battery, and capacity inputs that discharge policy uses together. `TopUpFrame` supplies the charging controller with its own view, including whether the discharge executor is busy. |
+| `FleetPower` and `ChargeActivity` | Power readbacks, eligibility, and active charge information supplied to household policy. |
+| `DischargeGoal` and `ChargePermission` | A combined watt target with allocation constraints and the operational checks for starting or continuing a charge. HEMS combines the fleet's status with its own explanation for waiting. |
+| `FleetSnapshot` and `TopUpFrame` | Battery readbacks and the control inputs used inside the fleet. |
 | `BatteryPlan` and `DischargeCommand` | The plan describes the strategy, per-battery targets, and blockers. A command proposes a single battery, cap in watts, and peak-protection flag. |
 | `HemsState` | The published evaluation, including telemetry, the forecast, the live discharge result, and recent setting changes. |
 
@@ -155,12 +192,13 @@ power to decide whether it can add a charging load.
 
 ## Follow a discharge command
 
-`LiveControlPipeline.observe()` in [control/live.py](control/live.py) reads the
-latest policy and calls `evaluate_discharge()` in
-[planning/live_battery.py](planning/live_battery.py). With **800 W** of grid
-import and **500 W** of battery discharge, the estimated demand before battery
-support is **1,300 W**. If the same battery were charging at 500 W, its AC
-reading would be **−500 W**, yielding **300 W** of underlying demand.
+`discharge_goal()` in [planning/household.py](planning/household.py) calculates
+the fleet-wide request. With **800 W** of grid import and **500 W** of battery
+discharge, the estimated demand before battery support is **1,300 W**. If the
+same battery were charging at 500 W, its AC reading would be **−500 W**,
+yielding **300 W** of underlying demand. The fleet calls
+`allocate_discharge()` in [planning/live_battery.py](planning/live_battery.py)
+to turn the request into individual battery targets.
 
 | Decision | How the planner handles it |
 | --- | --- |
@@ -179,17 +217,17 @@ attributes all read the plan from the published `HemsState`.
 
 ```mermaid
 sequenceDiagram
-    participant C as HemsCoordinator
-    participant P as LiveControlPipeline
+    participant P as Household policy
+    participant C as FleetBMS
     participant E as NativeExecutor
     participant M as Marstek through Home Assistant
-    C->>P: Evaluate current fleet and forecast
-    P->>E: Schedule one eligible DischargeCommand
-    P-->>C: Return BatteryPlan in LiveControlResult
-    C->>C: Publish HemsState with latest capacity assessment
-    E->>C: Read fresh telemetry with published capacity
-    C->>P: Recompute candidate with current policy
-    P-->>E: Return current candidate, if any
+    C->>P: Fleet power reports
+    P-->>C: Aggregate discharge goal
+    C->>E: Schedule one eligible DischargeCommand
+    E->>C: Read fresh battery reports
+    C->>P: Revalidate goal using fresh power reports
+    P-->>C: Current goal from fresh meter inputs and latest forecast
+    C-->>E: Recomputed candidate, if any
     alt Candidate matches and fresh readback still matches the previous cap
         E->>M: Set native maximum discharge power
         M-->>E: Report discharge cap and measured AC power
@@ -205,11 +243,11 @@ sequenceDiagram
 ```
 
 The [executor](control/executor.py) queues one discharge write at a time. Its
-background task yields once so the coordinator can publish the current capacity
-assessment. `_live_frame()` then rereads source entities and pairs them with
-that published assessment. The pipeline recalculates the candidate with current
-policy, report times, battery state, and top-up ownership. An outdated quarter
-or evidence timestamp can invalidate the assessment for this decision.
+background task yields once so the coordinator can publish the current assessment.
+The fleet rereads battery reports and asks household policy for an updated goal.
+The policy rereads the meter and checks the assessment and its timestamps.
+The fleet then recomputes the candidate using the updated goal, battery limits,
+and top-up ownership.
 
 To confirm the setting, the executor reads the target battery's cap and measured
 AC power after the driver echo window. A readback is a value reported by
@@ -228,10 +266,11 @@ uses switch services for RS485 and `select.select_option` for mode changes.
 
 ## Follow an off-peak charge
 
-[OffPeakTopUp](control/top_up.py) is a separate controller. It waits for the
-off-peak window in Home Assistant's local time, usable meter evidence, enough
-import headroom, and three idle batteries in Self Consumption with zero
-discharge caps. It picks the lowest state of charge (SOC) and requests a step
+[ChargingPolicy](planning/charging.py) checks the off-peak window in Home
+Assistant's local time, usable meter evidence, and import headroom.
+[TopUpController](control/top_up.py) uses that permission once three batteries
+are idle in Self Consumption with zero discharge caps. It picks the lowest
+state of charge (SOC) and requests a step
 of up to five percentage points, rounded down to the battery's range and
 bounded by the household target. The configured defaults are **800 W** and
 **40% SOC**. The requested power is fixed for the active step, subject to the
@@ -239,10 +278,10 @@ battery's native ceiling.
 
 ```mermaid
 sequenceDiagram
-    participant C as HemsCoordinator
-    participant U as OffPeakTopUp
+    participant C as FleetBMS
+    participant U as TopUpController
     participant M as Marstek through Home Assistant
-    C->>U: Report fleet state and available import headroom
+    C->>U: Supply battery state and charging permission
     opt Native charge ceiling is higher than requested power
         U->>M: Lower and confirm the temporary charge ceiling
     end
@@ -252,8 +291,8 @@ sequenceDiagram
     U->>M: Send native Charge to SOC target
     M-->>U: Report target and measured AC power
     loop Until native completion or a stop condition
-        C->>U: Supply fresh fleet and capacity observations
-        U->>U: Check target, power, controls, and headroom
+        C->>U: Supply fresh battery reports and renew permission
+        U->>U: Check target, power, controls, and permission
     end
     U->>M: Stop if needed and turn RS485 off
     M-->>U: Confirm RS485 off, Self Consumption, and idle power
@@ -316,10 +355,10 @@ reported ceiling in place.
 | [\_\_init\_\_.py](__init__.py), [config_flow.py](config_flow.py) | Load the integration and validate its configured sources. |
 | [coordinator.py](coordinator.py) | Own the running components, listen to source entities, and publish evaluations. |
 | [telemetry/](telemetry/), [models/](models/) | Resolve Home Assistant entities, normalize readings, and define the records shared across the integration. |
-| [planning/capacity.py](planning/capacity.py), [planning/live_battery.py](planning/live_battery.py) | Forecast grid import and calculate discharge targets. |
-| [control/live.py](control/live.py), [control/executor.py](control/executor.py) | Apply live policy and confirm a discharge setting change. The executor module also contains the service adapter shared by both controllers. |
+| [planning/capacity.py](planning/capacity.py), [planning/household.py](planning/household.py), [planning/charging.py](planning/charging.py) | Forecast grid import, calculate a fleet discharge goal, and authorize charging. |
+| [planning/live_battery.py](planning/live_battery.py), [control/executor.py](control/executor.py) | Allocate discharge and confirm individual cap changes. The executor module also contains the Marstek service adapter. |
 | [control/top_up.py](control/top_up.py) | Run off-peak charging and recover an interrupted handoff. |
-| [control/manager.py](control/manager.py), [settings.py](settings.py) | Apply household preferences, manage control authority, and explain current status. |
+| [control/fleet.py](control/fleet.py), [settings.py](settings.py) | Apply fleet-wide goals, coordinate charging and discharging, and report battery status. |
 | [sensor.py](sensor.py), [diagnostics.py](diagnostics.py) | Expose measurements, controller decisions, and diagnostic context. |
 
 ## Trace a surprising result
@@ -327,9 +366,9 @@ reported ceiling in place.
 | Question | Where to look |
 | --- | --- |
 | Why is the forecast waiting or stale? | **Capacity risk** and **Live readiness** show the assessment and source age. Follow the meter readings into `CapacityEngine.observe()` to see whether it has a current quarter baseline and sustained power history. |
-| Why did HEMS choose this strategy? | **Battery strategy** shows `decision_reason`, `blockers`, and `planned_targets`. Follow `LiveControlPipeline._evaluate()` into `evaluate_discharge()`. The manager also accounts for top-up ownership when displaying the strategy. |
+| Why did HEMS choose this strategy? | **Battery strategy** shows `decision_reason`, `blockers`, and `planned_targets`. Follow `discharge_goal()` into `allocate_discharge()`. The fleet accounts for top-up ownership when reporting the strategy. |
 | Was a requested limit applied? | **Battery management** shows the pending request, reported limit, and last confirmed limit for each unit. **Battery discharging power** shows measured output. `NativeExecutor._execute()` owns the confirmation logic. |
-| Why is top-up on but idle? | The top-up switch's `status`, `active_charge_power_w`, and `native_target_charge_pct` give charging context. Follow `OffPeakTopUp.observe()` for start checks and `_release()` for handoff checks. |
+| Why is top-up on but idle? | The top-up switch's `status`, `active_charge_power_w`, and `native_target_charge_pct` give charging context. Follow `ChargingPolicy.observe()` for permission and `TopUpController._release()` for handoff checks. |
 
 The tests are useful entry points for tracing behavior without a Home Assistant
 installation. They exercise HEMS code with Home Assistant boundaries stubbed.
@@ -339,7 +378,7 @@ installation. They exercise HEMS code with Home Assistant boundaries stubbed.
 | Missing data, units, and freshness, plus the coordinator's publication and reload ordering | [test_telemetry.py](tests/test_telemetry.py) |
 | Discharge reserves and native cap allocation | [test_battery_planners.py](tests/test_battery_planners.py) |
 | Top-up versus discharge, partial fleets, and fresh policy checks | [test_pipelines.py](tests/test_pipelines.py) |
-| Control authorization, saved settings, and discharge recovery | [test_manager.py](tests/test_manager.py) |
+| Control authorization, saved settings, and discharge recovery | [test_fleet.py](tests/test_fleet.py) |
 | Native Charge to SOC, quarter boundaries, and release retries | [test_top_up.py](tests/test_top_up.py) |
 | How a plan, requested limit, confirmed cap, and measured power appear in Home Assistant | [test_sensor.py](tests/test_sensor.py) |
 

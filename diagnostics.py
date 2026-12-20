@@ -61,8 +61,8 @@ def summary(coordinator: HemsCoordinator) -> dict:
     return {
         "live_readiness": "armed" if state.live.armed else "blocked",
         "capacity_risk": state.capacity.risk.value,
-        "battery_strategy": coordinator.battery_control.battery_strategy_state,
-        "decision_reason": coordinator.battery_control.battery_control_status,
+        "battery_strategy": coordinator.fleet.battery_strategy_state,
+        "decision_reason": coordinator.fleet.battery_control_status,
         "last_successful_evaluation": state.last_success.isoformat()
         if state.last_success
         else None,

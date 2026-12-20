@@ -1,6 +1,6 @@
-"""Supervise optional off-peak charging through Marstek's native SOC target.
+"""Supervise charging through Marstek's native SOC target.
 
-Charges one battery per balancing step when grid headroom allows, then verifies
+Charges one battery per balancing step with household approval, then verifies
 the return to Self Consumption. Failed releases retain ownership and retry.
 """
 
@@ -8,31 +8,28 @@ import asyncio
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, tzinfo
+from datetime import datetime, timedelta
 
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
 from ..models.battery import IDLE_W, Battery, WorkMode
-from ..planning.capacity import CapacityAssessment, Risk, quarter_at
+from ..models.charging import ChargeActivity, ChargePermission
 from ..const import (
     DEFAULT_TOP_UP_POWER_W, DEFAULT_TOP_UP_TARGET_SOC, MAX_TOP_UP_POWER_W,
-    METER_MAX_AGE, TOP_UP_POWER, TOP_UP_TARGET,
+    TOP_UP_POWER, TOP_UP_TARGET,
 )
-from ..settings import NUMBERS, off_peak
-from ..telemetry.marstek import (
-    TOP_UP_MAX_AGE, MarstekTelemetry, TopUpControls, fresh_state, top_up_soc_range,
-)
-from ..models.readings import Reading
+from ..settings import NUMBERS
+from ..telemetry.entities import fresh_state
+from ..telemetry.marstek import TOP_UP_MAX_AGE, MarstekTelemetry, TopUpControls, top_up_soc_range
 from .executor import MarstekServiceAdapter
 
 STEP_SOC = 5
-_MARGIN_W = 100
+AWAITING_CHARGE_REQUEST = "Waiting for a charge request"
 _DRIVER_ECHO = timedelta(seconds=4)
 _RELEASE_SETTLE = timedelta(seconds=2)
 _STOP_BUFFER = timedelta(seconds=30)
-_ROLLOVER_GRACE = timedelta(seconds=5)
 _WRITE_TIMEOUT = 15
 _READ_TIMEOUT = 35
 _RETRY_DELAYS = (30, 60, 120, 300)
@@ -42,40 +39,15 @@ _LOGGER = logging.getLogger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class TopUpFrame:
-    """Battery readings, grid headroom and native-control activity for one check."""
+    """Battery reports and external authorization for one charging check."""
 
     now: datetime
     batteries: tuple[Battery, ...]
-    grid: Reading[float] | None
-    capacity: CapacityAssessment
     native_busy: bool
+    permission: ChargePermission
 
     def battery(self, key: str) -> Battery | None:
         return next((unit for unit in self.batteries if unit.key == key), None)
-
-    def has_headroom(
-        self, now: datetime, already_charging_w: float = 0,
-        *, charge_w: int = DEFAULT_TOP_UP_POWER_W,
-    ) -> bool:
-        capacity = self.capacity
-        return (
-            self.has_fresh_grid(now)
-            and capacity.quarter == quarter_at(now)
-            and capacity.risk is Risk.WITHIN_TARGET
-            and capacity.evidence is not None
-            and timedelta(0) <= now - capacity.evidence.as_of <= METER_MAX_AGE
-            and capacity.remaining_allowed_average_w is not None
-            and max(0, self.grid.value + max(0, charge_w - already_charging_w)) + _MARGIN_W
-            <= min(capacity.target_w, capacity.remaining_allowed_average_w)
-        )
-
-    def has_fresh_grid(self, now: datetime) -> bool:
-        return (
-            not self.native_busy
-            and timedelta(0) <= now - self.now <= METER_MAX_AGE
-            and self.grid is not None
-            and self.grid.is_fresh(now, METER_MAX_AGE)
-        )
 
 
 def next_battery(
@@ -92,11 +64,11 @@ class _PauseTopUp(Exception):
     """Normal pause; release the battery without treating the pause as a fault."""
 
 
-class OffPeakTopUp:
+class TopUpController:
     """Own a charging step from native target setup through verified release.
 
-    Watches power, SOC and headroom while Marstek charges. Recovery keeps this
-    battery reserved and prevents the next charge until handoff is confirmed.
+    Watches power, SOC and charging permission. Recovery reserves the battery
+    until handoff is confirmed.
     """
 
     def __init__(
@@ -104,7 +76,6 @@ class OffPeakTopUp:
         hass: HomeAssistant,
         telemetry: MarstekTelemetry,
         adapter: MarstekServiceAdapter,
-        local_tz: tzinfo,
         changed: Callable[[], None],
         *,
         charge_w: int = DEFAULT_TOP_UP_POWER_W,
@@ -113,7 +84,6 @@ class OffPeakTopUp:
         self._hass = hass
         self._telemetry = telemetry
         self._adapter = adapter
-        self._local_tz = local_tz
         self._changed = changed
         self._configured_charge_w = NUMBERS[TOP_UP_POWER].validate(charge_w)
         self._target_soc = NUMBERS[TOP_UP_TARGET].validate(target_soc)
@@ -121,7 +91,6 @@ class OffPeakTopUp:
         self.native_target_soc: int | None = None
         self._bindings: dict[str, TopUpControls] = {}
         self._frame: TopUpFrame | None = None
-        self._rollover_from: TopUpFrame | None = None
         self._charging_confirmed = False
         self._reports = asyncio.Event()
         self._task: asyncio.Task | None = None
@@ -170,6 +139,12 @@ class OffPeakTopUp:
     def battery(self) -> str | None:
         return self._telemetry.names.get(self._owned) if self._owned else None
 
+    def activity(self, batteries: tuple[Battery, ...], *, available: bool) -> ChargeActivity:
+        unit = next((unit for unit in batteries if unit.key == self._owned), None)
+        return ChargeActivity(
+            self.charge_w, unit.ac if unit is not None else None, self._charging_confirmed, available,
+        )
+
     def _value(self, entity: str, now: datetime) -> str | None:
         if (state := fresh_state(self._hass, entity, now, TOP_UP_MAX_AGE)) is not None:
             return state.state
@@ -187,7 +162,7 @@ class OffPeakTopUp:
         # Rearming must not erase a pending release or its retry delay.
         self.enabled = True
         if self._retry_after is None:
-            self.status = "Waiting for off-peak charging"
+            self.status = AWAITING_CHARGE_REQUEST
         self._changed()
 
     def disable(self) -> None:
@@ -221,13 +196,6 @@ class OffPeakTopUp:
         )
 
     def observe(self, frame: TopUpFrame) -> None:
-        if self._frame is not None and quarter_at(self._frame.now) != quarter_at(frame.now):
-            self._rollover_from = self._frame if self._charging_confirmed else None
-        if frame.capacity.quarter == quarter_at(frame.now) and (
-            frame.capacity.risk is not Risk.WAITING or frame.capacity.evidence is not None
-        ):
-            # Once evidence (or a fault) arrives, this quarter cannot reopen grace.
-            self._rollover_from = None
         self._frame = frame
         self._reports.set()
         if self._closed or self._task:
@@ -270,10 +238,8 @@ class OffPeakTopUp:
             and all(b.soc is not None for b in frame.batteries)
         ):
             self.status = f"All batteries at or above {self.target_soc}%"
-        elif not self._in_window(frame.now):
-            self.status = "Waiting for off-peak hours"
-        elif not frame.has_headroom(frame.now, charge_w=self.charge_w):
-            self.status = "Waiting for grid headroom"
+        elif not frame.permission.may_start:
+            self.status = AWAITING_CHARGE_REQUEST
         elif (
             choice is None
             or not self._fleet_idle(frame)
@@ -317,9 +283,6 @@ class OffPeakTopUp:
             for unit in frame.batteries
         )
 
-    def _in_window(self, now: datetime) -> bool:
-        return off_peak(now, self._local_tz) and off_peak(now + _STOP_BUFFER, self._local_tz)
-
     def _may_continue(self, key: str | None = None, *, at_target: bool = False) -> bool:
         frame = self._frame
         now = dt_util.utcnow()
@@ -327,7 +290,6 @@ class OffPeakTopUp:
             frame is None
             or not self.enabled
             or self._closed
-            or not self._in_window(now)
             or not self._fleet_idle(frame, key)
         ):
             return False
@@ -337,63 +299,17 @@ class OffPeakTopUp:
         if self.native_target_soc is not None and self.native_target_soc > self.target_soc:
             return False  # Replace a higher native target before allowing further charging.
         charging = max(0, -unit.ac.value) if unit is not None and unit.ac is not None else 0
-        return frame.has_headroom(now, charging, charge_w=self.charge_w) or (
-            key is not None and self._rollover_headroom(key, now)
+        confirmed = (
+            key is not None and key == self._owned and self._charging_confirmed
+            and self.native_target_soc is not None
+            and self._power_confirmed(key, now - TOP_UP_MAX_AGE, charging=True)
         )
-
-    def _rollover_headroom(self, key: str, now: datetime) -> bool:
-        """Bridge only the first missing energy report, never a new charge."""
-        frame = self._frame
-        quarter = quarter_at(now)
-        if (
-            not self._charging_confirmed or key != self._owned
-            or self.native_target_soc is None
-            or not quarter.start <= now < quarter.start + _ROLLOVER_GRACE
-            or frame is None or not frame.has_fresh_grid(now)
-            or not self._power_confirmed(key, now - TOP_UP_MAX_AGE, charging=True)
-        ):
-            return False
-        previous = self._rollover_from
-        if quarter_at(frame.now).end == quarter.start:
-            previous = frame  # No observation at all since the boundary yet.
-        elif not (
-            frame.capacity.quarter == quarter
-            and frame.capacity.risk is Risk.WAITING
-            and frame.capacity.evidence is None
-        ):
-            return False
-        unit = previous.battery(key) if previous is not None else None
-        return (
-            previous is not None
-            and previous.capacity.quarter.end == quarter.start
-            and timedelta(0) <= now - previous.now <= METER_MAX_AGE
-            and previous.capacity.evidence is not None
-            and timedelta(0) <= now - previous.capacity.evidence.as_of <= METER_MAX_AGE
-            and previous.capacity.target_w == frame.capacity.target_w
-            and unit is not None and unit.ac is not None
-            and unit.ac.is_fresh(previous.now, TOP_UP_MAX_AGE)
-            and previous.has_headroom(previous.now, max(0, -unit.ac.value), charge_w=self.charge_w)
-            # Grid power already includes this charge. Do not add it again or
-            # invent a zero-energy baseline for the unmeasured new quarter.
-            and max(0, frame.grid.value) + _MARGIN_W < frame.capacity.target_w
-        )
+        return frame.permission.can_continue(now, charging, confirmed)
 
     async def _wait_for_report(self) -> None:
-        """Recheck at the boundary and its fixed deadline even without events."""
+        """Recheck when household approval calls for a new decision."""
         now = dt_util.utcnow()
-        quarter = quarter_at(now)
-        deadline = quarter.start + _ROLLOVER_GRACE
-        if now >= deadline:
-            deadline = quarter.end
-        if self._frame is not None:
-            deadline = min(deadline, self._frame.now + METER_MAX_AGE)
-            if self._frame.grid is not None:
-                deadline = min(deadline, self._frame.grid.reported_at + METER_MAX_AGE)
-            evidence = self._frame.capacity.evidence
-            if evidence is None and self._rollover_from is not None:
-                evidence = self._rollover_from.capacity.evidence
-            if evidence is not None:
-                deadline = min(deadline, evidence.as_of + METER_MAX_AGE)
+        deadline = self._frame.permission.next_check(now)
         try:
             await asyncio.wait_for(self._reports.wait(), max(0.001, (deadline - now).total_seconds()))
         except TimeoutError:
@@ -736,7 +652,6 @@ class OffPeakTopUp:
             fault = True
         finally:
             self._charging_confirmed = False
-            self._rollover_from = None
             try:
                 if not self._closed and (requested or self.temporary_charge_limit is not None):
                     await self._release(key, controls)

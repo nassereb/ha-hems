@@ -270,9 +270,9 @@ class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
     @property
     def native_value(self) -> float | str | datetime | None:
         if self.entity_description.key == "battery_strategy":
-            return self.coordinator.battery_control.battery_strategy_state
+            return self.coordinator.fleet.battery_strategy_state
         if self.entity_description.key == "battery_management":
-            return self.coordinator.battery_control.battery_control_status
+            return self.coordinator.fleet.battery_control_status
         return self.entity_description.value(self.coordinator.data)
 
     @property
@@ -281,7 +281,7 @@ class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
             return self._household_batteries()
         if self.entity_description.key == "live_readiness":
             result = summary(self.coordinator)
-            result["peak_protection_reserve_pct"] = self.coordinator.battery_control.peak_reserve
+            result["peak_protection_reserve_pct"] = self.coordinator.peak_reserve
             return result
         if self.entity_description.key == "verified_discharge":
             return {
@@ -290,10 +290,11 @@ class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
         if self.entity_description.key != "battery_strategy":
             return None
         plan = self.coordinator.data.live.plan if self.coordinator.data.live.armed else None
-        names = self.coordinator.telemetry.marstek.names
+        fleet = self.coordinator.fleet
+        names = fleet.names
         return {
-            "decision_reason": self.coordinator.battery_control.battery_control_status,
-            "top_up_status": self.coordinator.top_up.status,
+            "decision_reason": fleet.battery_control_status,
+            "top_up_status": self.coordinator.top_up_status,
             "peak_protection_reserve_pct": plan.reserve if plan else None,
             "blockers": plan.blocked if plan else (),
             "planned_targets": [
@@ -316,20 +317,22 @@ class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
                 for change in self.coordinator.data.native_setting_changes
             ],
             "actual_readbacks": [
-                readback(b, names[b.key], self.coordinator.last_battery_readbacks.get(b.key))
+                readback(b, names[b.key], fleet.last_readback(b.key))
                 for b in self.coordinator.data.fleet
             ],
         }
 
     def _household_batteries(self) -> dict:
         c = self.coordinator
-        request = c.battery_control.discharge_request
+        fleet = c.fleet
+        names = fleet.names
+        request = fleet.discharge_request
         result = []
         for b in c.data.fleet:
             pending = request is not None and request.battery == b.key
             result.append(
                 {
-                    "name": c.telemetry.marstek.names[b.key],
+                    "name": names[b.key],
                     "charge_pct": b.soc,
                     "power_w": round(b.ac.value) if b.ac is not None else None,
                     "mode": {
@@ -339,11 +342,11 @@ class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
                     }.get(b.mode, "Not available"),
                     "reported_limit_w": None if pending else b.max_discharge_w,
                     "requested_limit_w": request.watts if pending else None,
-                    "last_confirmed_limit_w": c.battery_control.last_confirmed_w.get(b.key),
-                    "management": c.battery_control.unit_status(b.key),
+                    "last_confirmed_limit_w": fleet.last_confirmed_w.get(b.key),
+                    "management": fleet.unit_status(b.key),
                 }
             )
         return {
             "batteries": result,
-            "capacity_protection": c.battery_control.capacity_status,
+            "capacity_protection": c.capacity_status,
         }

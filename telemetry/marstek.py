@@ -1,12 +1,12 @@
-"""Resolve existing Marstek entities and normalize battery and PV readings.
+"""Resolve existing Marstek entities and normalize battery readings.
 
 Uses registry roles so renamed entities still work. Supplies fresh values,
-native ranges and observed setting changes to the coordinator and control layer.
+native ranges and observed setting changes to battery control.
 """
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from math import isfinite
 from typing import Any
 
@@ -17,12 +17,11 @@ from homeassistant.helpers import entity_registry as er
 
 from ..models.battery import Battery, Capabilities, NativeRange, Setting, WorkMode
 from ..const import BATTERY_MAX_AGE, POWER_UNITS
-from ..models.readings import Reading, scaled_number
+from ..models.readings import Reading
+from .entities import fresh_state, read_number
 
 MARSTEK = "marstek_modbus"
 BATTERY_DEVICES = "battery_devices"
-MEASURED_PV = "measured_pv"
-_PV_AGE = timedelta(seconds=75)
 TOP_UP_MAX_AGE = BATTERY_MAX_AGE
 _TOP_UP_ROLES = {
     "rs485_control_mode": "switch",
@@ -123,34 +122,6 @@ def discover_devices(hass: HomeAssistant) -> list[str]:
     )
 
 
-def fresh_state(
-    hass: HomeAssistant, entity_id: str | None, now: datetime, max_age: timedelta
-) -> State | None:
-    state = hass.states.get(entity_id) if entity_id is not None else None
-    if (
-        state is None
-        or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN)
-        or state.attributes.get("restored")
-        or not Reading(state.state, state.last_reported).is_fresh(now, max_age)
-    ):
-        return None
-    return state
-
-
-def read_number(
-    state: State | None,
-    units: dict[str, float],
-    *,
-    signed: bool = False,
-    implicit_unit: str | None = None,
-) -> Reading[float] | None:
-    if state is None:
-        return None
-    unit = state.attributes.get(ATTR_UNIT_OF_MEASUREMENT) or implicit_unit
-    value = scaled_number(state.state, unit, units, allow_negative=signed)
-    return Reading(value, state.last_reported) if value is not None else None
-
-
 def _range(state: State | None, unit: str) -> NativeRange | None:
     if state is None or state.attributes.get(ATTR_UNIT_OF_MEASUREMENT) not in (unit, None):
         return None
@@ -178,7 +149,6 @@ class MarstekTelemetry:
 
     def __init__(self, hass: HomeAssistant, options: Mapping[str, Any]) -> None:
         self._hass = hass
-        self._options = options
         self._roles = {device: roles(hass, device) for device in options.get(BATTERY_DEVICES, ())}
         registry = dr.async_get(hass)
         self.names = {}
@@ -195,8 +165,7 @@ class MarstekTelemetry:
 
     @property
     def entity_ids(self) -> set[str]:
-        loads = {self._options[MEASURED_PV]} if MEASURED_PV in self._options else set()
-        return loads.union(*(mapping.values() for mapping in self._roles.values()))
+        return {entity for mapping in self._roles.values() for entity in mapping.values()}
 
     def top_up_controls(self) -> dict[str, TopUpControls]:
         """Resolve currently enabled force controls for the selected battery devices."""
@@ -289,7 +258,3 @@ class MarstekTelemetry:
                 # solar-only charging, or safe mode transitions on this firmware.
             ),
         )
-
-    def solar(self, now: datetime) -> Reading[float] | None:
-        state = fresh_state(self._hass, self._options.get(MEASURED_PV), now, _PV_AGE)
-        return read_number(state, POWER_UNITS)

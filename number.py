@@ -1,7 +1,6 @@
 """Expose editable household policy settings as Home Assistant number entities.
 
-Uses settings.py for defaults and validation, then asks the coordinator to save
-and apply changes to reserves, capacity targets and off-peak charging preferences.
+Uses settings.py for defaults and sends edits to the household forecast or fleet.
 """
 
 from homeassistant.components.number import NumberEntity, NumberMode
@@ -13,9 +12,9 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import HemsConfigEntry
-from .const import DOMAIN
+from .const import CAPACITY_TARGET, DOMAIN
 from .coordinator import HemsCoordinator
-from .settings import NUMBERS, number_value, update_number
+from .settings import NUMBERS, number_value
 
 
 async def async_setup_entry(
@@ -57,7 +56,9 @@ class HemsNumber(CoordinatorEntity[HemsCoordinator], NumberEntity):
 
     async def async_set_native_value(self, value: float) -> None:
         try:
-            options = update_number(self.coordinator.config_entry.options, self._key, value)
+            if self._key == CAPACITY_TARGET:
+                self.coordinator.set_capacity_target(value)
+            else:
+                self.coordinator.fleet.set_number(self._key, value)
         except ValueError as err:
             raise HomeAssistantError(str(err)) from err
-        self.coordinator.update_options(options)

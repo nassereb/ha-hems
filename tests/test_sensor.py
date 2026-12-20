@@ -67,9 +67,10 @@ class SensorTests(unittest.TestCase):
         description = next(d for d in sensor.SENSORS if d.key == 'battery_management')
         manager = SimpleNamespace(discharge_request=DischargeCommand('battery', 0),
                                   last_confirmed_w={'battery': 250}, unit_status=lambda key: 'Managed by HEMS',
-                                  capacity_status='Available')
-        coordinator = SimpleNamespace(battery_control=manager, data=SimpleNamespace(fleet=(UNIT,)),
-                                      telemetry=SimpleNamespace(marstek=SimpleNamespace(names={'battery': 'Battery'})))
+                                  names={'battery': 'Battery'})
+        coordinator = SimpleNamespace(
+            fleet=manager, data=SimpleNamespace(fleet=(UNIT,)), capacity_status='Available',
+        )
         entity = sensor.HemsSensor(SimpleNamespace(entry_id='office', runtime_data=coordinator), description)
         battery = entity.extra_state_attributes['batteries'][0]
         self.assertIsNone(battery['reported_limit_w'])
@@ -81,10 +82,13 @@ class SensorTests(unittest.TestCase):
         description = next(d for d in sensor.SENSORS if d.key == 'battery_strategy')
         self.assertTrue(description.entity_registry_enabled_default)
         self.assertIsNone(description.entity_category)
-        manager = SimpleNamespace(battery_strategy_state='inactive', battery_control_status='Off')
-        coordinator = SimpleNamespace(battery_control=manager,
+        manager = SimpleNamespace(
+            battery_strategy_state='inactive', battery_control_status='Off', names={},
+        )
+        coordinator = SimpleNamespace(
+            fleet=manager, top_up_status='Waiting for grid headroom',
             data=SimpleNamespace(live=LiveControlResult(), fleet=(), native_setting_changes=()),
-            top_up=SimpleNamespace(status='Off'), telemetry=SimpleNamespace(marstek=SimpleNamespace(names={})))
+        )
         entity = sensor.HemsSensor(SimpleNamespace(entry_id='office', runtime_data=coordinator), description)
         self.assertEqual(entity._attr_unique_id, 'office_live_battery_strategy')
         for decision in ('preserve', 'solar', 'self_consumption', 'capacity', 'inactive', 'top_up'):
@@ -94,3 +98,4 @@ class SensorTests(unittest.TestCase):
         attributes = entity.extra_state_attributes
         self.assertEqual(attributes['planned_targets'], [])
         self.assertEqual(attributes['decision_reason'], 'Off')
+        self.assertEqual(attributes['top_up_status'], 'Waiting for grid headroom')

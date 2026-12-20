@@ -9,9 +9,10 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from .appliances import Appliance
-from .battery import Battery, BatteryPlan, FleetSnapshot, underlying_net_demand
+from .battery import Battery, BatteryPlan
 from .readings import MeterSnapshot, Reading
 from ..planning.capacity import CapacityAssessment
+from ..planning.household import net_demand
 
 if TYPE_CHECKING:
     from ..telemetry.marstek import NativeSettingChange
@@ -53,6 +54,4 @@ class HemsState:
 
     @property
     def net_demand_w(self) -> float | None:
-        return underlying_net_demand(
-            FleetSnapshot(now=self.evaluated_at, batteries=self.fleet, grid=self.meter.power)
-        )
+        return net_demand(self.evaluated_at, self.meter.power, tuple(unit.ac for unit in self.fleet))

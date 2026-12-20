@@ -5,17 +5,16 @@ from dataclasses import replace
 from datetime import timedelta
 import unittest
 
-from test_pipelines import NOW, UNIT, FRAME
+from test_pipelines import NOW, UNIT, FRAME, PEAK_RISK, evaluate_discharge
 from hems.models.battery import NativeRange, Strategy
 from hems.models.readings import Reading
 from hems.planning.capacity import Risk
-from hems.planning.live_battery import PEAK_RISK, evaluate_discharge
 from hems.settings import BatteryPolicy, DischargeLimits, update_number
 from hems.models.battery import DischargeCommand
 
 
 def fresh(frame, now):
-    return replace(frame, now=now, grid=Reading(frame.grid.value, now), batteries=tuple(
+    return replace(frame, now=now, grid=Reading(frame.grid.value, now), counter=Reading(1000, now), batteries=tuple(
         replace(unit, ac=Reading(unit.ac.value, now)) for unit in frame.batteries
     ))
 

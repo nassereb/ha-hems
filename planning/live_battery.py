@@ -8,22 +8,18 @@ from ..const import BATTERY_MAX_AGE
 from ..models.battery import (
     DISCHARGE_STOP_TOLERANCE_W,
     IDLE_W,
-    SELF_CONSUMPTION_HEADROOM_W,
     UNIT_LIMIT_W,
     Battery,
     BatteryPlan,
     DischargeCommand,
+    DischargeGoal,
     FleetSnapshot,
     Strategy,
     Target,
-    capacity_fleet,
-    underlying_net_demand,
+    available_discharge_power,
 )
-from ..settings import BatteryPolicy, DischargeLimits
-from .capacity import Risk
+from ..settings import DischargeLimits
 
-PEAK_RISK = {Risk.AT_RISK, Risk.UNAVOIDABLE}
-UNRELIABLE_METER = {Risk.STALE, Risk.METER_CONFLICT}
 TOP_UP_PENDING = "off_peak_top_up_pending"
 
 
@@ -35,29 +31,23 @@ def _discharge_reserve(battery: Battery, limits: DischargeLimits, reserve: int) 
     return max(reserve, limits.minimum_soc.get(battery.key, 0))
 
 
-def evaluate_discharge(
+def allocate_discharge(
     snapshot: FleetSnapshot,
     managed: set[str],
     limits: DischargeLimits,
-    policy: BatteryPolicy,
+    goal: DischargeGoal,
     *,
-    peak: bool,
-    top_up_target: int | None = None,
+    charging: str | None = None,
     owned_capacity: Set[str] = frozenset(),
 ) -> tuple[BatteryPlan, DischargeCommand | None]:
-    """Calculate allocations and the next write from the same fresh readings."""
+    """Allocate a fleet request and propose the next safe native cap change."""
     if not snapshot.batteries:
         return BatteryPlan(Strategy.NOT_CONFIGURED), None
-    fleet, reserved = capacity_fleet(snapshot) if peak else (snapshot, 0)
-    net = underlying_net_demand(fleet)
-    if peak:
-        top_up_target = None
-    ordinary_reserve = max(policy.peak_soc_reserve, top_up_target or 0)
-    reserve = policy.emergency_soc_reserve if peak else ordinary_reserve
-    targets = tuple(Target(b.key, _discharge_reserve(b, limits, reserve)) for b in fleet.batteries)
+    fleet, reserved = _available_fleet(snapshot, goal, charging) if goal.allow_partial else (snapshot, 0)
+    targets = tuple(Target(b.key, _discharge_reserve(b, limits, goal.reserve)) for b in fleet.batteries)
 
-    if top_up_target is not None and any(
-        b.soc is None or not top_up_target <= b.soc <= 100 for b in fleet.batteries
+    if goal.hold_until_soc is not None and any(
+        b.soc is None or not goal.hold_until_soc <= b.soc <= 100 for b in fleet.batteries
     ):
         # Closing a known cap needs no grid estimate or SOC reading.
         stop = next((
@@ -66,14 +56,21 @@ def evaluate_discharge(
             if b.key in managed and b.discharge_cap_ready and b.max_discharge_w > 0
             and b.ac is not None and b.ac.is_fresh(fleet.now, BATTERY_MAX_AGE)
         ), None)
-        return BatteryPlan(Strategy.PRESERVE, net, ordinary_reserve, targets, (TOP_UP_PENDING,)), stop
+        return BatteryPlan(
+            Strategy.PRESERVE, goal.ordinary_reserve, targets, (TOP_UP_PENDING,),
+        ), stop
 
     blocked = []
     if len(fleet.batteries) < len(snapshot.batteries):
         blocked.append("some_batteries_unavailable_for_capacity")
-    if net is None or fleet.capacity_risk in UNRELIABLE_METER:
+    if goal.strategy is Strategy.DEGRADED or any(
+        unit.ac is None or not isfinite(unit.ac.value) or not unit.ac.is_fresh(fleet.now, BATTERY_MAX_AGE)
+        for unit in fleet.batteries
+    ):
         blocked.append("unavailable_or_unaligned_battery_data")
-        return BatteryPlan(Strategy.DEGRADED, net, ordinary_reserve, targets, tuple(blocked)), None
+        return BatteryPlan(
+            Strategy.DEGRADED, goal.ordinary_reserve, targets, tuple(blocked),
+        ), None
 
     power = [b.ac.value for b in fleet.batteries]
     opposing_flows = any(w > IDLE_W for w in power) and any(w < -IDLE_W for w in power)
@@ -82,35 +79,37 @@ def evaluate_discharge(
         blocked.append("opposing_battery_flows")
     if exceeds_limit:
         blocked.append("observed_ac_limit_exceeded")
-    headroom = SELF_CONSUMPTION_HEADROOM_W if net > 0 and not peak else 0
-    budget = max(0, net + headroom)
-    demand = 0
-    if opposing_flows or exceeds_limit:
-        strategy = Strategy.DEGRADED
-    elif peak:
-        reduction = fleet.peak_correction_w
-        if reduction is None:
-            reduction = fleet.reduction_w
-        if reduction is None or not isfinite(reduction):
-            reduction = 0
-        demand = net if fleet.capacity_risk is Risk.UNAVOIDABLE else min(
-            net, sum(max(0, w) for w in power) + reduction
-        )
-        strategy = Strategy.CAPACITY
-    elif net > 0:
-        demand = budget
-        strategy = Strategy.SELF_CONSUMPTION
-    else:
-        strategy = Strategy.SOLAR if net < 0 else Strategy.PRESERVE
-
+    unsafe_flow = opposing_flows or exceeds_limit
+    strategy = Strategy.DEGRADED if unsafe_flow else goal.strategy
+    demand = 0 if unsafe_flow else goal.watts
     targets = _allocate(fleet, targets, managed, limits, remaining=min(demand, limits.site_w - reserved))
     if strategy is Strategy.SELF_CONSUMPTION and not any(t.discharge_w for t in targets):
         strategy = Strategy.PRESERVE
-    plan = BatteryPlan(strategy, net, ordinary_reserve, targets, tuple(blocked))
+    plan = BatteryPlan(strategy, goal.ordinary_reserve, targets, tuple(blocked))
     proposal = _next_cap(
-        fleet, targets, limits, managed, owned_capacity, reserved=reserved, budget=budget, peak=peak,
+        fleet, targets, limits, managed, owned_capacity, reserved=reserved, goal=goal,
     )
     return plan, proposal
+
+
+def _available_fleet(
+    snapshot: FleetSnapshot, goal: DischargeGoal, charging: str | None,
+) -> tuple[FleetSnapshot, float]:
+    """Use independently ready batteries and reserve site power for excluded peers."""
+    eligible = []
+    reserved = 0.0
+    for unit in snapshot.batteries:
+        power = available_discharge_power(unit, snapshot.now)
+        if unit.key != charging and power is not None and goal.reports and goal.reports.includes(power):
+            eligible.append(unit)
+            continue
+        cap, ac = unit.max_discharge_w, unit.ac
+        reserved += max(
+            cap if cap is not None and isfinite(cap) and cap >= 0 else UNIT_LIMIT_W,
+            max(0, ac.value) if ac is not None and isfinite(ac.value)
+            and ac.is_fresh(snapshot.now, BATTERY_MAX_AGE) else 0,
+        )
+    return replace(snapshot, batteries=tuple(eligible)), reserved
 
 
 def _allocate(
@@ -144,7 +143,7 @@ def _allocate(
 
 def _next_cap(
     fleet: FleetSnapshot, targets: tuple[Target, ...], limits: DischargeLimits,
-    managed: set[str], owned_capacity: Set[str], *, reserved: float, budget: float, peak: bool,
+    managed: set[str], owned_capacity: Set[str], *, reserved: float, goal: DischargeGoal,
 ) -> DischargeCommand | None:
     """Apply the remaining fleet budget and make reductions before increases."""
     fleet_by_key = {unit.key: unit for unit in fleet.batteries}
@@ -163,7 +162,7 @@ def _next_cap(
         for unit in fleet.batteries
     )
     increase = None
-    recovering = peak and fleet.capacity_risk is Risk.WITHIN_TARGET
+    peak = goal.allow_partial
     for target in targets:
         key = target.key
         battery = fleet_by_key.get(key)
@@ -172,8 +171,8 @@ def _next_cap(
         current = battery.max_discharge_w
         peers = total_caps - peer_caps[key]
         allowance = max(0, min(limits.unit_limit(key), limits.site_w - reserved - peers))
-        requested = min(target.discharge_w, allowance, max(current, budget - peers))
-        if recovering:
+        requested = min(target.discharge_w, allowance, max(current, goal.increase_budget_w - peers))
+        if goal.reduce_owned_only:
             requested = min(requested, current) if key in owned_capacity else 0
         watts = battery.capabilities.discharge_w.below(requested) or 0
         if watts < current and (watts == 0 or current - watts >= 100 or current > allowance or peak):

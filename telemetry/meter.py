@@ -14,7 +14,7 @@ from ..const import (
     MONTHLY_PEAK, NATIVE_DEMAND, POWER_UNITS, TARIFF_REGISTER,
 )
 from ..models.readings import MeterSnapshot, Reading
-from .marstek import fresh_state, read_number
+from .entities import fresh_state, read_number
 
 
 class MeterTelemetry:

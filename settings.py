@@ -6,7 +6,7 @@ Used by configuration forms, number entities and discharge planning.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, tzinfo
 from math import isfinite
 from typing import Any
@@ -59,6 +59,8 @@ def off_peak(now: datetime, local_tz: tzinfo) -> bool:
 
 
 DISCHARGE_LIMITS = "discharge_limits"
+FLEET_MAX_DISCHARGE = "fleet_max_discharge_w"
+FLEET_MAX_DISCHARGE_SETTING = NumberSetting(FLEET_LIMIT_W, 0, FLEET_LIMIT_W, "W")
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,7 +73,11 @@ class DischargeLimits:
 
     @classmethod
     def from_options(cls, options: Mapping[str, Any]) -> DischargeLimits:
-        return cls(**options.get(DISCHARGE_LIMITS, {}))
+        limits = cls(**options.get(DISCHARGE_LIMITS, {}))
+        requested = FLEET_MAX_DISCHARGE_SETTING.validate(
+            options.get(FLEET_MAX_DISCHARGE, FLEET_LIMIT_W)
+        )
+        return replace(limits, site_w=requested) if requested < limits.site_w else limits
 
     def unit_limit(self, key: str) -> int:
         return min(UNIT_LIMIT_W, self.site_w, self.unit_w.get(key, UNIT_LIMIT_W))

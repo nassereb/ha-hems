@@ -1,4 +1,4 @@
-"""Read optional household appliance sensors for monitoring.
+"""Read optional household appliance and solar sensors for monitoring.
 
 Maps washer operation states and appliance power readings into shared records.
 These observations do not grant appliance-control authority or drive battery plans.
@@ -12,10 +12,11 @@ from homeassistant.core import HomeAssistant
 
 from ..models.appliances import CONTROL_MAX_AGE, Appliance, Load, Operation
 from ..const import POWER_UNITS
-from .marstek import fresh_state, read_number
+from .entities import fresh_state, read_number
 from ..models.readings import Reading
 
 LOAD_SOURCES = "load_sources"
+MEASURED_PV = "measured_pv"
 LOAD_SUGGESTIONS = {
     "washer_status": "sensor.wasmachine_operation_state",
     "washer_power": "sensor.plug_08_power",
@@ -33,14 +34,15 @@ _WASHER = {
 }
 
 
-class ApplianceTelemetry:
-    """Collect configured washer, dishwasher and dryer observations.
+class HouseholdTelemetry:
+    """Collect configured solar, washer, dishwasher and dryer observations.
 
     Normalizes supported status text and power units while retaining missing data.
     """
 
     def __init__(self, hass: HomeAssistant, options: Mapping[str, Any]) -> None:
         self._hass = hass
+        self._pv = options.get(MEASURED_PV)
         self._sources = {
             key: entity for key, entity in options.get(LOAD_SOURCES, {}).items()
             if key in LOAD_SUGGESTIONS
@@ -48,7 +50,13 @@ class ApplianceTelemetry:
 
     @property
     def entity_ids(self) -> set[str]:
-        return set(self._sources.values())
+        entities = set(self._sources.values())
+        if self._pv is not None:
+            entities.add(self._pv)
+        return entities
+
+    def solar(self, now: datetime) -> Reading[float] | None:
+        return read_number(fresh_state(self._hass, self._pv, now, CONTROL_MAX_AGE), POWER_UNITS)
 
     def read(self, now: datetime) -> tuple[Appliance, ...]:
         def state(key: str, age: timedelta = CONTROL_MAX_AGE):

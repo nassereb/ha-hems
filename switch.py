@@ -45,23 +45,23 @@ class HouseholdSwitch(CoordinatorEntity[HemsCoordinator], SwitchEntity):
     @property
     def is_on(self) -> bool:
         if self._key == AUTOMATIC_MANAGEMENT:
-            return self.coordinator.battery_control.automatic_enabled
+            return self.coordinator.fleet.automatic_enabled
         return self.coordinator.config_entry.options.get(self._key, True)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         await async_require_admin(self.hass, self._context)
         if self._key == AUTOMATIC_MANAGEMENT:
-            self.coordinator.battery_control.start_automatic()
+            self.coordinator.fleet.start_automatic()
         else:
-            self.coordinator.battery_control.set_discharge_preference(self._key, True)
+            self.coordinator.set_discharge_preference(self._key, True)
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         if self._key == AUTOMATIC_MANAGEMENT:
-            self.coordinator.battery_control.stop_automatic(include_top_up=False)
+            self.coordinator.fleet.stop_automatic(include_top_up=False)
         else:
             await async_require_admin(self.hass, self._context)
-            self.coordinator.battery_control.set_discharge_preference(self._key, False)
+            self.coordinator.set_discharge_preference(self._key, False)
         self.async_write_ha_state()
 
 
@@ -85,26 +85,17 @@ class OffPeakTopUpSwitch(CoordinatorEntity[HemsCoordinator], SwitchEntity):
 
     @property
     def is_on(self) -> bool:
-        return self.coordinator.battery_control.top_up_enabled
+        return self.coordinator.fleet.top_up_enabled
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        top_up = self.coordinator.top_up
-        return {
-            "status": top_up.status,
-            "battery": top_up.battery,
-            "target_charge_pct": top_up.target_soc,
-            "configured_charge_power_w": top_up.configured_charge_w,
-            "active_charge_power_w": top_up.charge_w if top_up.engaged else None,
-            "native_target_charge_pct": top_up.native_target_soc,
-            "resets_on_restart": False,
-        }
+        return {"status": self.coordinator.top_up_status, **self.coordinator.fleet.top_up_attributes()}
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         await async_require_admin(self.hass, self._context)
-        self.coordinator.battery_control.set_top_up(True)
+        self.coordinator.fleet.enable_top_up()
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        self.coordinator.battery_control.set_top_up(False)
+        self.coordinator.fleet.resume_self_consumption()
         self.async_write_ha_state()

@@ -30,7 +30,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: HemsConfigEntry) -> None
 
 async def async_unload_entry(hass: HomeAssistant, entry: HemsConfigEntry) -> None:
     """Unload platforms; Home Assistant then removes the listeners."""
-    entry.runtime_data.stop()
-    await entry.runtime_data.native.async_close()
+    await entry.runtime_data.async_stop()
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         raise ConfigEntryError("Could not unload HEMS platforms")

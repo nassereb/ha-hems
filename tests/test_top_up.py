@@ -2,26 +2,27 @@
 
 import support  # noqa: F401
 import asyncio
-from dataclasses import replace
-from datetime import timedelta
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from ha_boundaries import home_assistant_boundaries
-from test_pipelines import NOW, UNIT, assessment
+from test_pipelines import NOW, UNIT, DischargeHarness, assessment
 from hems.const import DEFAULT_TOP_UP_POWER_W, TOP_UP_POWER, TOP_UP_TARGET
 from hems.models.readings import MeterSnapshot, Reading
 from hems.settings import number_value, update_number
-from hems.planning.capacity import CapacityEngine, Risk
-from hems.models.battery import DischargeCommand, FleetSnapshot, NativeRange, Setting, Strategy, WorkMode
-from hems.control.live import LiveControlPipeline
+from hems.planning.capacity import CapacityAssessment, CapacityEngine, Risk
+from hems.models.battery import Battery, DischargeCommand, FleetSnapshot, NativeRange, Setting, Strategy, WorkMode
+from hems.models.charging import ChargeActivity
+from hems.planning.charging import ChargeInputs, ChargingPolicy
 from hems.planning.capacity import quarter_at
 
 with home_assistant_boundaries():
     from homeassistant.core import Context
     from homeassistant.exceptions import HomeAssistantError
-    from hems.control.top_up import OffPeakTopUp, TopUpFrame, next_battery
+    from hems.control.top_up import AWAITING_CHARGE_REQUEST, TopUpController, TopUpFrame, next_battery
     from hems.control.executor import MarstekServiceAdapter, NativeExecutor
     from hems.telemetry.marstek import TopUpControls
 
@@ -30,11 +31,29 @@ CONTROLS = TopUpControls('switch.force', 'number.force_power', 'select.force_mod
                          'number.charge_limit', 'number.charge_to_soc')
 
 
+@dataclass(frozen=True)
+class ChargingScenario:
+    now: datetime
+    batteries: tuple[Battery, ...]
+    grid: Reading[float] | None
+    capacity: CapacityAssessment
+    native_busy: bool
+
+    def has_headroom(self, now, charging_w=0, *, charge_w):
+        activity = ChargeActivity(charge_w, None, False, not self.native_busy)
+        return ChargeInputs(self.now, self.grid, self.capacity, activity).has_headroom(now, charging_w)
+
+    def battery_frame(self, controller, policy):
+        activity = controller.activity(self.batteries, available=not self.native_busy)
+        approval = policy.observe(ChargeInputs(self.now, self.grid, self.capacity, activity))
+        return TopUpFrame(self.now, self.batteries, self.native_busy, approval)
+
+
 def frame(grid=1900, ac=0, cap=1200):
     units = tuple(replace(UNIT, key=str(i), soc=20, max_charge_w=cap,
                           ac=Reading(ac if i == 0 else 0, NOW)) for i in range(3))
     capacity = replace(assessment(Risk.WITHIN_TARGET), remaining_allowed_average_w=2500)
-    return TopUpFrame(NOW, units, Reading(grid, NOW), capacity, False)
+    return ChargingScenario(NOW, units, Reading(grid, NOW), capacity, False)
 
 
 class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
@@ -53,10 +72,15 @@ class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
                                          top_up_controls=lambda: {'0': CONTROLS},
                                          control_entity=lambda key, setting: 'select.work_mode')
         self.adapter = MarstekServiceAdapter(self.hass, self.telemetry)
-        self.top_up = OffPeakTopUp(self.hass, self.telemetry, self.adapter, NOW.tzinfo,
+        self.top_up = TopUpController(self.hass, self.telemetry, self.adapter,
                                    Mock(), charge_w=500)
         self.top_up._bindings = {str(i): CONTROLS for i in range(3)}
-        self.top_up._frame = frame()
+        self.policy = ChargingPolicy(NOW.tzinfo)
+        self.policy._in_window = Mock(return_value=True)
+        self.top_up._frame = self.battery_frame(frame())
+
+    def battery_frame(self, scenario):
+        return scenario.battery_frame(self.top_up, self.policy)
 
     def test_setting_default_and_validation(self):
         self.assertEqual(number_value({}, TOP_UP_POWER), DEFAULT_TOP_UP_POWER_W)
@@ -103,7 +127,7 @@ class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
         self.top_up._value = Mock(return_value='off')
         complete = replace(frame(), batteries=tuple(
             replace(unit, soc=70) for unit in frame().batteries))
-        self.top_up.observe(complete)
+        self.top_up.observe(self.battery_frame(complete))
         self.assertEqual(self.top_up.status, 'All batteries at or above 67%')
         self.assertIsNone(self.top_up._task)
 
@@ -111,7 +135,6 @@ class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
         self.top_up.enabled = True
         self.top_up._owned = '0'
         self.top_up._session_charge_w = 500
-        self.top_up._in_window = Mock(return_value=True)
         self.top_up._fleet_idle = Mock(return_value=True)
         self.top_up._prepare_charge_limit = AsyncMock(return_value=500)
         self.top_up._wait = AsyncMock()
@@ -147,8 +170,7 @@ class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
         self.hass.async_create_background_task = create_task
         self.top_up.enabled = True
         self.top_up._value = Mock(return_value='off')
-        self.top_up._in_window = Mock(return_value=True)
-        self.top_up.observe(frame())
+        self.top_up.observe(self.battery_frame(frame()))
         self.assertEqual(self.top_up.status, 'Starting top-up')
         self.assertEqual(self.top_up.charge_w, 500)
         self.top_up.configure(600)
@@ -156,9 +178,9 @@ class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.top_up.charge_w, 500)
 
     def test_observed_power_checks_use_session_power(self):
-        self.top_up._frame = frame(ac=-450)
+        self.top_up._frame = self.battery_frame(frame(ac=-450))
         self.assertTrue(self.top_up._power_confirmed('0', NOW - timedelta(seconds=1), charging=True))
-        self.top_up._frame = frame(ac=-600)
+        self.top_up._frame = self.battery_frame(frame(ac=-600))
         self.assertFalse(self.top_up._power_confirmed('0', NOW - timedelta(seconds=1), charging=True))
         with self.assertRaisesRegex(HomeAssistantError, 'exceeded'):
             self.top_up._check_ac_limit('0')
@@ -172,7 +194,7 @@ class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
                                                    'set_value', value=500)
 
     async def test_stricter_native_cap_is_preserved(self):
-        self.top_up._frame = frame(cap=300)
+        self.top_up._frame = self.battery_frame(frame(cap=300))
         self.top_up._write = AsyncMock()
         self.top_up._charge_ceiling_is_set = Mock(return_value=True)
         self.assertEqual(await self.top_up._prepare_charge_limit('0', CONTROLS), 300)
@@ -206,9 +228,9 @@ class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
         roomy = replace(frame(grid=900), capacity=replace(
             frame().capacity, target_w=3500, remaining_allowed_average_w=3500))
         self.assertTrue(roomy.has_headroom(NOW, charge_w=2500))
-        self.top_up._frame = frame(ac=-2400)
+        self.top_up._frame = self.battery_frame(frame(ac=-2400))
         self.assertTrue(self.top_up._power_confirmed('0', NOW - timedelta(seconds=1), charging=True))
-        self.top_up._frame = frame(ac=-2600)
+        self.top_up._frame = self.battery_frame(frame(ac=-2600))
         with self.assertRaisesRegex(HomeAssistantError, 'exceeded'):
             self.top_up._check_ac_limit('0')
 
@@ -378,9 +400,10 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
             top_up_controls=lambda: self.bindings,
             control_entity=lambda key, setting: f'select.work_{key}',
             battery=lambda key, now: self.units.get(key))
-        self.top_up = OffPeakTopUp(self.hass, self.telemetry,
+        self.policy = ChargingPolicy(self.now.tzinfo)
+        self.top_up = TopUpController(self.hass, self.telemetry,
                                    MarstekServiceAdapter(self.hass, self.telemetry),
-                                   self.now.tzinfo, Mock(), charge_w=500, target_soc=50)
+                                   Mock(), charge_w=500, target_soc=50)
         self.top_up.enable()
         self.report()
 
@@ -411,11 +434,14 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
                            evidence=replace(capacity.evidence, as_of=self.now))
         if self.capacity_meter is not None:
             capacity = self.capacity_meter()
-        self.current = TopUpFrame(self.now, tuple(self.units.values()), Reading(self.grid_w, self.now),
+        self.current = ChargingScenario(self.now, tuple(self.units.values()), Reading(self.grid_w, self.now),
                                   capacity, False)
         if self.on_report is not None:
             self.on_report()
-        self.top_up.observe(self.current)
+        self.observe(self.current)
+
+    def observe(self, scenario):
+        self.top_up.observe(scenario.battery_frame(self.top_up, self.policy))
 
     async def service(self, domain, service, data, **kwargs):
         self.writes.append((domain, service, dict(data)))
@@ -531,7 +557,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_rollover_rejects_insufficient_headroom_and_bad_data(self):
         await self.rollover()
         good = self.current
-        previous = self.top_up._rollover_from
+        previous = self.policy._rollover_from
         bad_frames = {
             'no margin': replace(good, grid=Reading(2400, self.now)),
             'over target': replace(good, grid=Reading(2500, self.now)),
@@ -550,22 +576,25 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         }
         for reason, bad in bad_frames.items():
             with self.subTest(reason=reason):
-                self.top_up._frame = good
-                self.top_up._rollover_from = previous
-                self.top_up.observe(bad)
+                self.policy._rollover_from = previous
+                self.observe(good)
+                self.observe(bad)
                 self.assertFalse(self.top_up._may_continue('0'))
-        self.top_up._frame = good
-        self.top_up._rollover_from = previous
+        self.observe(good)
+        self.policy._rollover_from = previous
+        self.observe(good)
         self.assertTrue(self.top_up._may_continue('0'))
         # A previous within-target assessment is insufficient if its actual
         # headroom check failed (e.g. the remaining energy budget was too small).
-        self.top_up._rollover_from = replace(previous, capacity=replace(
+        self.policy._rollover_from = replace(previous, capacity=replace(
             previous.capacity, remaining_allowed_average_w=2200))
+        self.observe(good)
         self.assertFalse(self.top_up._may_continue('0'))
         # A previously fresh counter can also expire during the gap.
-        self.top_up._rollover_from = replace(previous, capacity=replace(
+        self.policy._rollover_from = replace(previous, capacity=replace(
             previous.capacity, evidence=replace(previous.capacity.evidence,
                 as_of=self.now - timedelta(seconds=21))))
+        self.observe(good)
         self.assertFalse(self.top_up._may_continue('0'))
 
     async def test_insufficient_rollover_headroom_uses_existing_release(self):
@@ -599,7 +628,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.report()
         self.assertTrue(self.top_up._may_continue('0'))
         self.assertIsNotNone(self.current.capacity.evidence)
-        self.top_up.observe(replace(self.current, capacity=replace(
+        self.observe(replace(self.current, capacity=replace(
             waiting.capacity, elapsed_s=2, remaining_s=898)))
         self.assertFalse(self.top_up._may_continue('0'))
 
@@ -644,13 +673,15 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         # Exercise admission with an idle fleet and no owned step as well.
         idle = replace(self.current, batteries=tuple(replace(unit, ac=Reading(0, self.now))
                                                    for unit in self.current.batteries))
-        other = OffPeakTopUp(self.hass, self.telemetry, self.top_up._adapter,
-                            self.now.tzinfo, Mock(), charge_w=500)
+        other = TopUpController(self.hass, self.telemetry, self.top_up._adapter,
+                            Mock(), charge_w=500)
         other.enable()
         other._value = Mock(return_value='off')
-        other.observe(idle)
+        policy = ChargingPolicy(self.now.tzinfo)
+        other.observe(idle.battery_frame(other, policy))
         self.assertIsNone(other._task)
-        self.assertEqual(other.status, 'Waiting for grid headroom')
+        self.assertEqual(other.status, AWAITING_CHARGE_REQUEST)
+        self.assertEqual(policy.waiting_reason, 'Waiting for grid headroom')
         self.assertEqual(self.writes, before)
 
     async def test_manual_charge_and_failed_stop_recover_then_all_three_reach_target(self):
@@ -961,15 +992,16 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.states[self.bindings['0'].control].state = 'on'
         self.states[self.bindings['0'].mode].state = 'charge'
         self.units['0'] = replace(self.units['0'], ac=Reading(-500, self.now))
-        self.top_up = OffPeakTopUp(self.hass, self.telemetry,
+        self.top_up = TopUpController(self.hass, self.telemetry,
                                    MarstekServiceAdapter(self.hass, self.telemetry),
-                                   self.now.tzinfo, Mock())
+                                   Mock())
         self.top_up.enable()
         self.report()
         await asyncio.wait_for(self.top_up._task, 1)
         self.assertEqual(self.states[self.bindings['0'].control].state, 'off')
         self.report(30)
-        self.assertEqual(self.top_up.status, 'Waiting for off-peak hours')
+        self.assertEqual(self.top_up.status, AWAITING_CHARGE_REQUEST)
+        self.assertEqual(self.policy.waiting_reason, 'Waiting for off-peak hours')
         self.assertIsNone(self.top_up._task)
 
     async def test_native_target_is_the_last_start_command_and_is_not_rewritten_while_charging(self):
@@ -1148,7 +1180,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.risk = risk
         self.grid_w = 3480
         self.report()
-        self.pipeline = LiveControlPipeline(local_tz=self.now.tzinfo, options=lambda: {}, battery_keys=self.units)
+        self.pipeline = DischargeHarness(local_tz=self.now.tzinfo, options=lambda: {}, battery_keys=self.units)
         self.telemetry.control_entity = lambda key, setting: (
             f'number.discharge_{key}' if setting == Setting.DISCHARGE_W else f'select.work_{key}')
         self.telemetry.discharge_readback = lambda key, now: Reading(
