@@ -14,7 +14,7 @@ from hems.const import DEFAULT_TOP_UP_POWER_W, TOP_UP_POWER, TOP_UP_TARGET
 from hems.models.readings import MeterSnapshot, Reading
 from hems.settings import number_value, update_number
 from hems.planning.capacity import CapacityEngine, Risk
-from hems.models.battery import NativeRange, Setting, Strategy, WorkMode
+from hems.models.battery import DischargeCommand, FleetSnapshot, NativeRange, Setting, Strategy, WorkMode
 from hems.control.live import LiveControlPipeline
 from hems.planning.capacity import quarter_at
 
@@ -1098,6 +1098,33 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HomeAssistantError):
             await self.top_up._adapter.write_top_up('0', controls, controls.soc_target,
                 'set_value', charge_w=500, goal_soc=25, value=25)
+
+    async def test_rejected_discharge_leaves_off_peak_top_up_free_to_charge(self):
+        await self.charging()
+        await self.finish_step(25)
+
+        command = DischargeCommand('0', 500, peak=True)
+        adapter = Mock(discharge_entity=Mock(return_value='number.discharge_0'),
+                       read_discharge=Mock(return_value=Reading(0, self.now)),
+                       write_discharge=AsyncMock())
+        self.native = NativeExecutor(self.hass, adapter, lambda now: frame,
+                                     lambda frame: command, Mock())
+        self.native.armed.add('0')
+        self.now += timedelta(seconds=31)
+        frame = FleetSnapshot(now=self.now, batteries=tuple(self.units.values()))
+        with patch.object(self.hass, 'async_create_background_task', lambda coro, name: asyncio.Task(
+            coro, loop=asyncio.get_running_loop(), name=name, eager_start=True,
+        )):
+            self.native.schedule(frame, command)
+            await self.native._task
+        adapter.write_discharge.assert_not_awaited()
+
+        def include_executor_activity():
+            self.current = replace(self.current, native_busy=self.native.busy)
+
+        self.on_report = include_executor_activity
+        self.report()
+        self.assertEqual(await self.charging(), '1')
 
     async def capacity_dispatch_with_unavailable_peer(self, risk, *, offline=False):
         """Use the real planner, safety gate, executor, adapter and top-up controller."""

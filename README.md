@@ -12,6 +12,9 @@ watts, and whether the command is for peak protection. Top-up uses the saved
 switch setting to resume and the release failure count to manage its alert.
 Top-up commands that require fresh battery readings check only the battery
 being commanded.
+Discharge commands wait for the latest capacity assessment to be published.
+A rejected command after reload leaves the executor available for fresh reports
+and off-peak top-up.
 
 Version **0.8.3** simplifies top-up recovery and removes unused controller code.
 

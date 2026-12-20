@@ -293,6 +293,9 @@ class NativeExecutor:
         key, watts = command.battery, command.watts
         attempted = False
         try:
+            # Home Assistant starts tasks eagerly. Let schedule() store the task
+            # and the coordinator publish capacity before running the prechecks.
+            await asyncio.sleep(0)
             now = dt_util.utcnow()
             s = self._frame(now)
             unit = next((b for b in s.batteries if b.key == key), None)

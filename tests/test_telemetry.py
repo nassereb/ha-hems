@@ -1,16 +1,19 @@
 """Read-boundary and coordinator wiring tests with real telemetry adapters."""
 
 import support  # noqa: F401
+import asyncio
 from dataclasses import FrozenInstanceError
 from datetime import timedelta
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from ha_boundaries import home_assistant_boundaries
 from test_pipelines import NOW, assessment
-from hems.const import GRID_POWER, IMPORT_ENERGY, MONTHLY_PEAK, NATIVE_DEMAND, TARIFF_REGISTER
-from hems.models.battery import WorkMode
+from hems.const import (
+    AUTOMATIC_MANAGEMENT, GRID_POWER, IMPORT_ENERGY, MONTHLY_PEAK, NATIVE_DEMAND, TARIFF_REGISTER,
+)
+from hems.models.battery import DischargeCommand, WorkMode
 from hems.diagnostics import summary
 from hems.settings import number_value, update_number
 
@@ -42,7 +45,7 @@ def state(value, unit=None, *, reported=NOW, **attributes):
     return SimpleNamespace(state=str(value), attributes=attributes, last_reported=reported)
 
 
-class TelemetryTests(unittest.TestCase):
+class TelemetryTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         patches = [
             patch('hems.telemetry.marstek.roles', return_value=ROLES),
@@ -209,6 +212,67 @@ class TelemetryTests(unittest.TestCase):
         frame = coordinator.native.prepare.call_args.args[0]
         self.assertIs(frame.grid, coordinator.data.meter.power)
         self.assertEqual(frame.now, coordinator.data.evaluated_at)
+
+    async def test_first_peak_write_after_reload_waits_for_publication_and_fresh_reports(self):
+        now = NOW
+        clock = patch('hems.control.executor.dt_util.utcnow', side_effect=lambda: now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.hass.is_stopping = False
+        self.hass.async_create_background_task = lambda coro, name: asyncio.Task(
+            coro, loop=asyncio.get_running_loop(), name=name, eager_start=True,
+        )
+        write = AsyncMock()
+        self.hass.services = SimpleNamespace(has_service=lambda *args: True, async_call=write)
+        self.hass.config_entries = SimpleNamespace(async_update_entry=Mock(
+            side_effect=lambda entry, *, options: setattr(entry, 'options', options),
+        ))
+        coordinator = self.coordinator()
+        self.addAsyncCleanup(coordinator.native.async_close)
+        coordinator.config_entry.options = {**OPTIONS, AUTOMATIC_MANAGEMENT: True}
+        self.assertIsNone(coordinator.data)
+
+        now = NOW + timedelta(seconds=5)
+        self.states[ROLES['ac_power']] = state(0, 'W')  # Still from before the reload cutoff.
+        self.states[BINDINGS[GRID_POWER]] = state(3000, 'W', reported=now)
+        cap_entity = ROLES['max_discharge_power']
+
+        def report_cap(watts, reported):
+            self.states[cap_entity] = state(watts, 'W', reported=reported, min=0, max=800, step=1)
+
+        report_cap(0, now)
+        native = coordinator.native
+        with patch('hems.coordinator.dt_util.utcnow', side_effect=lambda: now):
+            coordinator.refresh_snapshot()
+        await native._task
+        write.assert_not_awaited()
+        self.assertFalse(native.busy)
+        self.assertIsNone(native.discharge_request)
+
+        coordinator.battery_control.stop_automatic(include_top_up=False)
+        coordinator.battery_control.start_automatic()
+        self.assertTrue(native.active)
+
+        now += timedelta(seconds=1)
+        self.states[ROLES['ac_power']] = state(0, 'W', reported=now)
+        confirmed_at = now + timedelta(seconds=6)
+
+        def confirm(domain, service, data, **kwargs):
+            report_cap(data['value'], confirmed_at)
+            self.states[ROLES['ac_power']] = state(data['value'], 'W', reported=confirmed_at)
+
+        write.side_effect = confirm
+        # Give the queued write a different peak forecast from the one already published.
+        coordinator._capacity.observe.return_value = assessment(predicted=3500)
+        with patch('hems.coordinator.dt_util.utcnow', side_effect=lambda: now):
+            coordinator.refresh_snapshot()
+        self.assertEqual(native.discharge_request, DischargeCommand('battery', 800, peak=True))
+        with patch('hems.control.executor.dt_util.utcnow', side_effect=(now, now, confirmed_at, confirmed_at)):
+            await native._task
+        write.assert_awaited_once()
+        self.assertEqual(write.await_args.args, ('number', 'set_value', {'entity_id': cap_entity, 'value': 800}))
+        self.assertEqual(native.last_confirmed_w, {'battery': 800})
+        self.assertFalse(native.busy)
 
     def test_peak_reserve_is_saved_and_loaded_after_setup(self):
         coordinator = self.coordinator()
