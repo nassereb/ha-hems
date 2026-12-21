@@ -85,6 +85,11 @@ class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
     def battery_frame(self, scenario):
         return scenario.battery_frame(self.top_up, self.policy)
 
+    def session(self, watts=500):
+        session = self.top_up._new_session('0', watts)
+        self.top_up._session = session
+        return session
+
     def test_top_up_uses_all_configured_batteries_at_any_fleet_size(self):
         def capture(coro, name):
             coro.close()
@@ -211,35 +216,36 @@ class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_lowering_target_stops_an_active_step_without_a_sensor_update(self):
         self.top_up.enabled = True
-        self.top_up._owned = '0'
-        self.top_up._session_charge_w = 500
+        session = self.session()
         self.top_up._fleet_idle = Mock(return_value=True)
-        self.top_up._prepare_charge_limit = AsyncMock(return_value=500)
-        self.top_up._wait = AsyncMock()
-        self.top_up._write = AsyncMock(return_value=NOW)
-        self.top_up._confirmed = Mock(return_value=True)
-        self.top_up._power_confirmed = Mock(return_value=True)
-        self.top_up._charge_ceiling_is_set = Mock(return_value=True)
-        values = {CONTROLS.control: 'on', CONTROLS.mode: 'standby', CONTROLS.power: '500'}
-        self.top_up._value = Mock(side_effect=lambda entity, now: values[entity])
+        session.target_for_start = Mock(return_value=25)
+        session.prepare_limit = AsyncMock()
+        session.check_active = Mock()
+        session.charging = Mock(return_value=True)
+
+        async def start(target, wait):
+            session.target_soc = target
+            session.override_requested = True
+
+        session.start = start
         self.top_up._release = AsyncMock()
-        task = asyncio.create_task(self.top_up._run('0', 25))
+        task = asyncio.create_task(self.top_up._run(session, 25))
         await asyncio.sleep(0)
         self.assertFalse(task.done())
         self.assertEqual(self.top_up.status, 'Charging')
         self.top_up.configure(500, target_soc=15)  # Battery is already at 20%.
         await asyncio.wait_for(task, timeout=1)
-        self.top_up._release.assert_awaited_once_with('0', CONTROLS)
+        self.top_up._release.assert_awaited_once_with(session)
         self.assertIsNone(self.top_up._retry_after)
 
     async def test_lowered_target_prevents_a_queued_step_from_starting(self):
-        self.top_up._owned = '0'
+        session = self.session()
         self.top_up._may_continue = Mock(return_value=True)
-        self.top_up._write = AsyncMock()
+        session._write = AsyncMock()
         self.top_up.configure(500, target_soc=15)
-        await self.top_up._run('0', 25)
-        self.top_up._write.assert_not_awaited()
-        self.assertIsNone(self.top_up._owned)
+        await self.top_up._run(session, 25)
+        session._write.assert_not_awaited()
+        self.assertIsNone(self.top_up.owned_battery_key)
 
     def test_start_captures_power_and_changes_apply_to_next_step(self):
         def create_task(coro, name):
@@ -256,28 +262,30 @@ class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.top_up.charge_w, 500)
 
     def test_observed_power_checks_use_session_power(self):
+        session = self.session()
         self.top_up._frame = self.battery_frame(frame(ac=-450))
-        self.assertTrue(self.top_up._power_confirmed('0', NOW - timedelta(seconds=1), charging=True))
+        self.assertTrue(session.charging(NOW - timedelta(seconds=1)))
         self.top_up._frame = self.battery_frame(frame(ac=-600))
-        self.assertFalse(self.top_up._power_confirmed('0', NOW - timedelta(seconds=1), charging=True))
+        self.assertFalse(session.charging(NOW - timedelta(seconds=1)))
         with self.assertRaisesRegex(HomeAssistantError, 'exceeded'):
-            self.top_up._check_ac_limit('0')
+            session.check_limits()
 
     async def test_native_cap_is_lowered_to_selected_power(self):
-        self.top_up._write = AsyncMock(return_value=NOW)
-        self.top_up._wait = AsyncMock()
-        self.assertEqual(await self.top_up._prepare_charge_limit('0', CONTROLS), 500)
-        self.assertEqual(self.top_up.temporary_charge_limit, ('0', 1200, 500))
-        self.top_up._write.assert_awaited_once_with('0', CONTROLS, CONTROLS.charge_limit,
-                                                   'set_value', value=500)
+        session = self.session()
+        session._write = AsyncMock(return_value=NOW)
+        await session.prepare_limit(AsyncMock())
+        self.assertEqual(session.temporary_limit, (1200, 500))
+        session._write.assert_awaited_once_with(CONTROLS.charge_limit, 'set_value', value=500)
 
     async def test_stricter_native_cap_is_preserved(self):
         self.top_up._frame = self.battery_frame(frame(cap=300))
-        self.top_up._write = AsyncMock()
-        self.top_up._charge_ceiling_is_set = Mock(return_value=True)
-        self.assertEqual(await self.top_up._prepare_charge_limit('0', CONTROLS), 300)
-        self.top_up._write.assert_not_awaited()
-        self.assertIsNone(self.top_up.temporary_charge_limit)
+        session = self.session()
+        session._write = AsyncMock()
+        session._confirmed = Mock(return_value=True)
+        await session.prepare_limit(AsyncMock())
+        session._write.assert_not_awaited()
+        self.assertEqual(session._limit, 300)
+        self.assertIsNone(session.temporary_limit)
 
     async def test_adapter_accepts_only_the_validated_selected_force_power(self):
         await self.adapter.write_top_up('0', CONTROLS, CONTROLS.power, 'set_value',
@@ -294,23 +302,25 @@ class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_high_power_setting_reaches_adapter_and_preserves_stricter_native_cap(self):
         self.top_up.configure(2500)
-        await self.top_up._write('0', CONTROLS, CONTROLS.power, 'set_value', value=2500)
+        session = self.session(2500)
+        await session._write(CONTROLS.power, 'set_value', value=2500)
         self.assertEqual(self.hass.services.async_call.call_args.args[2]['value'], 2500)
-        self.top_up._charge_ceiling_is_set = Mock(return_value=True)
-        self.assertEqual(await self.top_up._prepare_charge_limit('0', CONTROLS), 1200)
-        self.assertIsNone(self.top_up.temporary_charge_limit)
+        session._confirmed = Mock(return_value=True)
+        await session.prepare_limit(AsyncMock())
+        self.assertEqual(session._limit, 1200)
+        self.assertIsNone(session.temporary_limit)
 
     def test_high_power_uses_matching_headroom_and_measured_power_checks(self):
-        self.top_up.configure(2500)
+        session = self.session(2500)
         self.assertFalse(frame().has_headroom(NOW, charge_w=2500))
         roomy = replace(frame(grid=900), capacity=replace(
             frame().capacity, target_w=3500, remaining_allowed_average_w=3500))
         self.assertTrue(roomy.has_headroom(NOW, charge_w=2500))
         self.top_up._frame = self.battery_frame(frame(ac=-2400))
-        self.assertTrue(self.top_up._power_confirmed('0', NOW - timedelta(seconds=1), charging=True))
+        self.assertTrue(session.charging(NOW - timedelta(seconds=1)))
         self.top_up._frame = self.battery_frame(frame(ac=-2600))
         with self.assertRaisesRegex(HomeAssistantError, 'exceeded'):
-            self.top_up._check_ac_limit('0')
+            session.check_limits()
 
     async def test_adapter_allows_matching_temporary_cap_and_restoration(self):
         unit = replace(UNIT, key='0', max_charge_w=500, capabilities=replace(
@@ -328,20 +338,16 @@ class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
                                              charge_w=500, value=2500, restore_from=800)
 
     async def test_release_restores_original_limit_using_active_step_power(self):
-        self.top_up._owned = '0'
-        self.top_up._session_charge_w = 500
-        self.top_up.temporary_charge_limit = ('0', 2500, 500)
+        session = self.session()
+        session.temporary_limit = (2500, 500)
         self.top_up.configure(600)
-        self.top_up._value = Mock(side_effect=lambda entity, now: '500' if entity == CONTROLS.charge_limit else 'off')
+        session._value = Mock(side_effect=lambda entity, now: '500' if entity == CONTROLS.charge_limit else 'off')
         self.top_up._wait = AsyncMock()
-        writes = []
-        async def write(key, controls, entity, service, **data):
-            writes.append((entity, service, data, self.top_up.charge_w))
-            return NOW
-        self.top_up._write = write
-        await self.top_up._release('0', CONTROLS)
-        self.assertIn((CONTROLS.charge_limit, 'set_value', {'value': 2500, 'restore_from': 500}, 500), writes)
-        self.assertIsNone(self.top_up.temporary_charge_limit)
+        session._write = AsyncMock(return_value=NOW)
+        await self.top_up._release(session)
+        session._write.assert_any_await(CONTROLS.charge_limit, 'set_value', value=2500, restore_from=500)
+        self.assertEqual(session.watts, 500)
+        self.assertIsNone(session.temporary_limit)
         self.assertEqual(self.top_up.charge_w, 600)
         self.assertFalse(self.top_up.engaged)
 
@@ -393,34 +399,33 @@ class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
         self.hass.services.async_call.assert_not_awaited()
 
     async def test_run_sends_selected_power_and_releases_when_continuation_stops(self):
-        self.top_up._session_charge_w = 500
-        self.top_up._owned = '0'
+        session = self.session()
         self.top_up._may_continue = Mock(side_effect=[True, True, False])
-        self.top_up._prepare_charge_limit = AsyncMock(return_value=500)
-        async def wait(check, *args):
+        session.prepare_limit = AsyncMock()
+        async def wait(check, **kwargs):
             self.assertTrue(check())
         self.top_up._wait = AsyncMock(side_effect=wait)
-        self.top_up._confirmed = Mock(side_effect=lambda entity, expected, after: True)
-        self.top_up._power_confirmed = Mock(return_value=True)
-        self.top_up._charge_ceiling_is_set = Mock(return_value=True)
+        session._confirmed = Mock(return_value=True)
+        session._idle = Mock(return_value=True)
+        session.charging = Mock(return_value=True)
         values = {CONTROLS.control: 'on', CONTROLS.mode: 'standby', CONTROLS.power: '500'}
-        self.top_up._value = Mock(side_effect=lambda entity, now: values[entity])
+        session._value = Mock(side_effect=lambda entity, now: values[entity])
         self.top_up._release = AsyncMock()
         async def write(*args, **kwargs):
             self.top_up.configure(600)  # Change the setting during this step.
             return NOW
-        self.top_up._write = AsyncMock(side_effect=write)
-        await self.top_up._run('0', 25)
-        self.top_up._write.assert_any_await('0', CONTROLS, CONTROLS.power, 'set_value', value=500)
-        self.top_up._confirmed.assert_any_call(CONTROLS.power, 500, NOW)
-        self.top_up._release.assert_awaited_once_with('0', CONTROLS)
+        session._write = AsyncMock(side_effect=write)
+        await self.top_up._run(session, 25)
+        session._write.assert_any_await(CONTROLS.power, 'set_value', value=500)
+        session._confirmed.assert_any_call(CONTROLS.power, 500, NOW)
+        self.top_up._release.assert_awaited_once_with(session)
         self.assertEqual(self.top_up.configured_charge_w, 600)
         self.assertEqual(self.top_up.charge_w, 500)
 
     async def test_write_passes_session_power_to_service_adapter(self):
-        self.top_up._session_charge_w = 500
+        session = self.session()
         self.top_up.configure(600)
-        await self.top_up._write('0', CONTROLS, CONTROLS.power, 'set_value', value=500)
+        await session._write(CONTROLS.power, 'set_value', value=500)
         self.assertEqual(self.hass.services.async_call.call_args.args[2]['value'], 500)
 
 
@@ -582,11 +587,11 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         for _ in range(80):
             await asyncio.sleep(0)
             if self.top_up.status == 'Charging':
-                return self.top_up._owned
+                return self.top_up.owned_battery_key
         self.fail(f'No charging step: {self.top_up.status}')
 
     async def finish_step(self, soc):
-        key = self.top_up._owned
+        key = self.top_up.owned_battery_key
         task = self.top_up._task
         self.units[key] = replace(self.units[key], soc=soc)
         self.report()
@@ -628,7 +633,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.current.capacity.risk, Risk.WITHIN_TARGET)
         self.assertEqual(self.writes, before)
         self.assertEqual(self.native_goals, {'0': 25})
-        self.assertEqual(self.top_up._owned, '0')
+        self.assertEqual(self.top_up.owned_battery_key, '0')
         await self.finish_step(25)
         self.assertFalse(self.top_up.engaged)
 
@@ -770,7 +775,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.finish_step(25)
         self.assertTrue(self.top_up.engaged)
         self.assertIsNotNone(self.top_up._retry_after)
-        self.assertEqual(self.top_up._owned, '0')
+        self.assertEqual(self.top_up.owned_battery_key, '0')
         self.assertEqual(self.states[self.bindings['0'].control].state, 'on')
         self.assertEqual(self.states[self.bindings['0'].mode].state, 'standby')
         self.report(29)
@@ -801,7 +806,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.top_up.disable()
         await asyncio.wait_for(task, 1)
         self.assertTrue(self.top_up.engaged)
-        self.assertEqual(self.top_up.temporary_charge_limit, ('0', 1200, 500))
+        self.assertEqual(self.top_up._session.temporary_limit, (1200, 500))
         # A successful manual RS485-off does not discard the pending cap restoration.
         self.states[self.bindings['0'].control].state = 'off'
         self.report(30)
@@ -838,7 +843,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.units['0'] = replace(self.units['0'], max_charge_w=650)
         await self.finish_step(25)
         self.assertEqual(self.units['0'].max_charge_w, 650)
-        self.assertIsNone(self.top_up.temporary_charge_limit)
+        self.assertIsNone(self.top_up._session)
         self.assertFalse(self.top_up.engaged)
         self.assertTrue(any(domain == 'persistent_notification' and 'preserved' in data.get('message', '')
                             for domain, _, data in self.writes))
@@ -852,10 +857,11 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.states[self.bindings['0'].control].state, 'off')
         self.assertTrue(self.top_up.engaged)
         self.assertIsNotNone(self.top_up._retry_after)
-        self.assertEqual(self.top_up._owned, '0')
+        self.assertEqual(self.top_up.owned_battery_key, '0')
 
     async def test_release_recovers_an_interrupted_manual_handover(self):
         await self.charging()
+        session = self.top_up._session
         self.mode_clears_control = True
         self.units['0'] = replace(self.units['0'], mode=WorkMode.MANUAL, ac=Reading(0, self.now))
         self.states['select.work_0'].state = WorkMode.MANUAL.value
@@ -864,7 +870,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.finish_step(25)
         self.assertEqual(self.units['0'].mode, WorkMode.SELF)
         self.assertFalse(self.top_up.engaged)
-        self.assertIsNone(self.top_up._mode_handover)
+        self.assertIsNone(session._handover)
 
     async def test_completed_step_releases_directly_without_manual_or_standby(self):
         await self.charging()
@@ -901,7 +907,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
                              for _, _, data in self.writes))
         self.assertFalse(self.top_up.engaged)
         self.assertIsNone(self.top_up._retry_after)
-        self.assertIsNone(self.top_up.temporary_charge_limit)
+        self.assertIsNone(self.top_up._session)
         self.assertEqual(self.units['0'].max_charge_w, 1200)
         self.assertEqual(self.states[self.bindings['0'].control].state, 'off')
         self.assertEqual(self.units['0'].mode, WorkMode.SELF)
@@ -918,10 +924,10 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.states[self.bindings['0'].control].state, 'on')
         self.assertTrue(self.top_up.engaged)
         self.assertIsNotNone(self.top_up._retry_after)
-        self.assertEqual(self.top_up._owned, '0')
-        self.assertEqual(self.top_up.temporary_charge_limit, ('0', 1200, 500))
+        self.assertEqual(self.top_up.owned_battery_key, '0')
+        self.assertEqual(self.top_up._session.temporary_limit, (1200, 500))
         self.assertEqual(self.units['0'].max_charge_w, 500)
-        self.assertIsNone(self.top_up._mode_handover)
+        self.assertIsNone(self.top_up._session._handover)
         self.assertEqual([data.get('option') for domain, _, data in self.writes if domain == 'select'],
                          ['standby', WorkMode.SELF.value])
         self.report(29)
@@ -953,9 +959,9 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.states[self.bindings['0'].control].state, 'off')
         self.assertTrue(self.top_up.engaged)
         self.assertIsNotNone(self.top_up._retry_after)
-        self.assertEqual(self.top_up._owned, '0')
+        self.assertEqual(self.top_up.owned_battery_key, '0')
         self.assertEqual(self.units['0'].max_charge_w, 500)
-        self.assertEqual(self.top_up.temporary_charge_limit, ('0', 1200, 500))
+        self.assertEqual(self.top_up._session.temporary_limit, (1200, 500))
         self.assertEqual(sum(service == 'turn_off' for _, service, _ in self.writes), 2)
         self.assertFalse(any(data.get('option') == WorkMode.MANUAL.value
                              for _, _, data in self.writes))
@@ -1031,8 +1037,8 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.units['0'].mode, WorkMode.SELF)
         self.assertTrue(self.top_up.engaged)
         self.assertIsNotNone(self.top_up._retry_after)
-        self.assertEqual(self.top_up._owned, '0')
-        self.assertEqual(self.top_up.temporary_charge_limit, ('0', 1200, 500))
+        self.assertEqual(self.top_up.owned_battery_key, '0')
+        self.assertEqual(self.top_up._session.temporary_limit, (1200, 500))
         self.assertEqual(self.units['0'].max_charge_w, 500)
         self.assertEqual(self.writes, [('switch', 'turn_off',
                                       {'entity_id': self.bindings['0'].control})])
@@ -1059,8 +1065,8 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.finish_step(25)
         self.assertTrue(self.top_up.engaged)
         self.assertIsNotNone(self.top_up._retry_after)
-        self.assertEqual(self.top_up._owned, '0')
-        self.assertIsNotNone(self.top_up.temporary_charge_limit)
+        self.assertEqual(self.top_up.owned_battery_key, '0')
+        self.assertIsNotNone(self.top_up._session.temporary_limit)
 
     async def test_saved_enable_recovers_existing_override_outside_off_peak_hours(self):
         self.top_up.close()
@@ -1314,7 +1320,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(self.top_up.engaged)
             self.assertEqual(self.top_up.owned_battery_key, blocked)
             self.assertEqual(self.units[blocked].max_discharge_w, 0)
-            self.assertIsNotNone(self.top_up.temporary_charge_limit)
+            self.assertIsNotNone(self.top_up._session.temporary_limit)
 
     async def test_capacity_dispatches_to_other_batteries_during_stuck_release_at_risk(self):
         await self.capacity_dispatch_with_unavailable_peer(Risk.AT_RISK)

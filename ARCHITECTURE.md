@@ -261,52 +261,55 @@ clears the task, leaving later evaluations free to decide again. A confirmed
 **800 W cap** can accompany **0 W measured power** when the battery has no
 demand to supply.
 
-Both controllers send settings through `MarstekServiceAdapter` in
-[control/marstek_adapter.py](control/marstek_adapter.py). It limits calls to the bound Home
-Assistant entities and actions. Discharge uses `number.set_value`. Top-up also
-uses switch services for RS485 and `select.select_option` for mode changes.
+The discharge executor and the Marstek charge session send settings through
+[MarstekServiceAdapter](control/marstek_adapter.py). It limits calls to the bound
+Home Assistant entities and actions. Discharge uses `number.set_value`. Top-up
+also uses switch services for RS485 and `select.select_option` for mode changes.
 
 ## Follow an off-peak charge
 
 [ChargingPolicy](planning/charging.py) checks the off-peak window in Home
 Assistant's local time, usable meter evidence, and import headroom. It puts the
 deadline in the charge request so a charge expires even without another meter
-event. [TopUpController](control/top_up.py) executes the request once all configured
-batteries are idle in Self Consumption with zero discharge caps. It picks the lowest
-state of charge (SOC) and requests a step
-of up to five percentage points, rounded down to the battery's range and
-bounded by the household target. The configured defaults are **800 W** and
-**40% SOC**. The requested power is fixed for the active step, subject to the
-battery's native ceiling.
+event. [TopUpController](control/top_up.py) waits for all configured batteries to
+be idle in Self Consumption with zero discharge caps. It picks the battery with
+the lowest state of charge (SOC) and asks a
+[MarstekChargeSession](control/marstek_charge.py) to charge it. Each step is up to
+five percentage points, rounded down to the battery's range and bounded by the
+household target. The configured defaults are **800 W** and **40% SOC**. The
+requested power is fixed for the active step, subject to the battery's native
+ceiling.
 
 ```mermaid
 sequenceDiagram
     participant C as FleetBMS
     participant U as TopUpController
+    participant S as MarstekChargeSession
     participant M as Marstek through Home Assistant
     C->>U: Supply battery state and charge request
+    U->>S: Charge the selected battery toward its step target
     opt Native charge ceiling is higher than requested power
-        U->>M: Lower and confirm the temporary charge ceiling
+        S->>M: Lower and confirm the temporary charge ceiling
     end
-    U->>M: Enable RS485 and select Standby
-    M-->>U: Report RS485 on, Standby, and idle AC power
-    U->>M: Set and confirm charge power
-    U->>M: Send native Charge to SOC target
-    M-->>U: Report target and measured AC power
+    S->>M: Enable RS485, select Standby, and set charge power
+    S->>M: Send native Charge to SOC target
+    M-->>S: Report target and measured AC power
     loop Until native completion or a stop condition
         C->>U: Update battery reports and charge request
-        U->>U: Check target, power, controls, and deadline
+        U->>S: Check the target, power, and device controls
+        U->>U: Check fleet conditions and deadline
     end
-    U->>M: Stop if needed and turn RS485 off
-    M-->>U: Confirm RS485 off, Self Consumption, and idle power
+    U->>S: Release the battery
+    S->>M: Stop if needed and turn RS485 off
+    M-->>S: Confirm RS485 off, Self Consumption, and idle power
     opt Charge ceiling still matches the temporary value
-        U->>M: Restore and confirm the earlier ceiling
+        S->>M: Restore and confirm the earlier ceiling
     end
-    U->>U: Release ownership and wait before another step
+    S-->>U: Confirm handoff
 ```
 
 `Charge to SOC` starts native charging toward a bounded target. It is a
-separate entity from the general charging cutoff. The controller writes it as
+separate entity from the general charging cutoff. The session writes it as
 the final start command and supervises the native stop. A confirmed active
 step can bridge up to five seconds of missing energy evidence just after a
 quarter boundary, subject to fresh grid and battery reports and available
@@ -339,7 +342,7 @@ stateDiagram-v2
 Release checks **RS485 off**, **Self Consumption**, and **idle measured AC
 power** after settling. An interrupted charge can use Standby to stop first.
 If the direct RS485-off step fails, the fallback confirms Standby and idle
-power, reasserts Self Consumption, then retries RS485-off. The controller only
+power, reasserts Self Consumption, then retries RS485-off. The session only
 restores a temporary charge ceiling if the current readback still matches the
 value it set. A newer external setting is preserved.
 
@@ -361,7 +364,8 @@ reported ceiling in place.
 | [planning/capacity.py](planning/capacity.py), [planning/household.py](planning/household.py), [planning/charging.py](planning/charging.py) | Forecast grid import, calculate a fleet discharge goal, and authorize charging. |
 | [control/discharge_allocation.py](control/discharge_allocation.py) | Turn requested fleet watts into per-battery caps and choose the next safe cap change. |
 | [control/executor.py](control/executor.py), [control/marstek_adapter.py](control/marstek_adapter.py) | Execute and verify a single cap change. The adapter translates device operations into Home Assistant service calls. |
-| [control/top_up.py](control/top_up.py) | Run off-peak charging and recover an interrupted handoff. |
+| [control/top_up.py](control/top_up.py) | Select the next battery to charge, supervise the fleet conditions and deadline, and schedule handoff retries. |
+| [control/marstek_charge.py](control/marstek_charge.py) | Start and confirm native charging on one battery, return it to Self Consumption, and restore its temporary charge ceiling. |
 | [control/fleet.py](control/fleet.py) | Own battery selection, balancing, control authority, and confirmed cap ownership. |
 | [settings.py](settings.py) | Validate configured targets and limits. |
 | [sensor.py](sensor.py), [diagnostics.py](diagnostics.py) | Present measurements, controller decisions, and diagnostic context. |
@@ -373,7 +377,7 @@ reported ceiling in place.
 | Why is the forecast waiting or stale? | **Capacity risk** and **Live readiness** show the assessment and source age. Follow the meter readings into `CapacityEngine.observe()` to see whether it has a current quarter baseline and sustained power history. |
 | Why did HEMS choose this strategy? | **Battery strategy** shows `decision_reason`, `blockers`, and `planned_targets`. Follow `discharge_goal()` into `allocate_discharge()`. The fleet accounts for top-up ownership when reporting the strategy. |
 | Was a requested limit applied? | **Battery management** shows the pending request, reported limit, and last confirmed limit for each unit. **Battery discharging power** shows measured output. `NativeExecutor._execute()` owns the confirmation logic. |
-| Why is top-up on but idle? | The top-up switch's `status`, `active_charge_power_w`, and `native_target_charge_pct` give charging context. Follow `ChargingPolicy.observe()` for the request or waiting reason and `TopUpController._release()` for handoff checks. |
+| Why is top-up on but idle? | The top-up switch's `status`, `active_charge_power_w`, and `native_target_charge_pct` give charging context. Follow `ChargingPolicy.observe()` for the request or waiting reason and `MarstekChargeSession.release()` for handoff checks. |
 
 The tests are useful entry points for tracing behavior without a Home Assistant
 installation. They exercise HEMS code with Home Assistant boundaries stubbed.
