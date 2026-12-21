@@ -4,11 +4,10 @@ Uses registry roles so renamed entities still work. Supplies fresh values,
 native ranges and observed setting changes to battery control.
 """
 
-from collections.abc import Mapping
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from math import isfinite
-from typing import Any
 
 from homeassistant.const import ATTR_UNIT_OF_MEASUREMENT, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant, State
@@ -95,6 +94,13 @@ def has_battery_bindings(hass: HomeAssistant, device_id: str) -> bool:
     return _REQUIRED <= roles(hass, device_id).keys()
 
 
+def valid_battery_selection(hass: HomeAssistant, device_ids: list[str]) -> bool:
+    """Accept distinct compatible batteries, including an empty selection for monitoring."""
+    return len(set(device_ids)) == len(device_ids) and all(
+        has_battery_bindings(hass, device_id) for device_id in device_ids
+    )
+
+
 def discover_devices(hass: HomeAssistant) -> list[str]:
     registry = dr.async_get(hass)
     return sorted(
@@ -132,9 +138,9 @@ class MarstekTelemetry:
     setting transitions.
     """
 
-    def __init__(self, hass: HomeAssistant, options: Mapping[str, Any]) -> None:
+    def __init__(self, hass: HomeAssistant, device_ids: Iterable[str]) -> None:
         self._hass = hass
-        self._roles = {device: roles(hass, device) for device in options.get(BATTERY_DEVICES, ())}
+        self._roles = {device: roles(hass, device) for device in device_ids}
         registry = dr.async_get(hass)
         self.names = {}
         for slot, key in enumerate(self._roles, 1):

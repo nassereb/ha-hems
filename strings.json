@@ -31,7 +31,7 @@
       "invalid_unit": "Select a sensor with the correct power or energy unit.",
       "duplicate_entity": "Use a different sensor for each measurement.",
       "different_meter": "Use readings from the same HomeWizard meter.",
-      "invalid_fleet": "Select all three Marstek batteries or leave the list empty to monitor the meter only."
+      "invalid_fleet": "Select distinct compatible Marstek batteries or leave the list empty to monitor the meter only."
     },
     "abort": {
       "already_configured": "HEMS is already configured for this installation.",
@@ -45,7 +45,7 @@
         "title": "Home energy settings",
         "description": "Select your batteries and optional solar and appliance sensors. Use the HEMS device settings for the import target and battery controls.",
         "data": {
-          "battery_devices": "Marstek batteries (all three)",
+          "battery_devices": "Marstek batteries",
           "measured_pv": "Measured solar production power"
         },
         "sections": {
@@ -63,7 +63,7 @@
       }
     },
     "error": {
-      "invalid_fleet": "Select all three distinct Marstek Modbus devices with their required telemetry and native limits, or clear the selection.",
+      "invalid_fleet": "Select distinct Marstek Modbus devices with their required telemetry and native limits, or clear the selection.",
       "invalid_source": "Select a compatible source for this measurement, not a forecast or duplicate."
     }
   },

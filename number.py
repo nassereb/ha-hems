@@ -12,7 +12,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import HemsConfigEntry
-from .const import CAPACITY_TARGET, DOMAIN
+from .const import DOMAIN
 from .coordinator import HemsCoordinator
 from .settings import NUMBERS, number_value
 
@@ -56,9 +56,6 @@ class HemsNumber(CoordinatorEntity[HemsCoordinator], NumberEntity):
 
     async def async_set_native_value(self, value: float) -> None:
         try:
-            if self._key == CAPACITY_TARGET:
-                self.coordinator.set_capacity_target(value)
-            else:
-                self.coordinator.fleet.set_number(self._key, value)
+            self.coordinator.set_number(self._key, value)
         except ValueError as err:
             raise HomeAssistantError(str(err)) from err

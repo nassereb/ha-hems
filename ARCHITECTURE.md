@@ -25,8 +25,9 @@ it can charge. [FleetBMS](control/fleet.py) owns battery selection, allocation,
 and which units HEMS may control. The [executor](control/executor.py) applies
 one discharge cap and reports the result. The
 [Marstek adapter](control/marstek_adapter.py) handles Home Assistant device
-services. The [coordinator](coordinator.py) passes requests and feedback between
-the layers. [Diagnostics](diagnostics.py) turns their state into dashboard text.
+services. The [coordinator](coordinator.py) saves Home Assistant preferences and
+passes requests, limits, and feedback between the layers. [Diagnostics](diagnostics.py)
+turns their state into dashboard text.
 
 ```mermaid
 flowchart LR
@@ -56,8 +57,8 @@ flowchart LR
 **Total electricity imported** counter. Optional meter inputs include native
 quarter-hour demand, monthly peak, and tariff. The config entry's `options`
 hold selected battery device IDs, optional solar and appliance bindings, and
-household settings. Setup accepts meter-only monitoring or three distinct
-Marstek devices with the required bindings.
+household settings. Setup accepts meter-only monitoring or any selection of
+distinct Marstek devices with the required bindings.
 
 `async_setup_entry()` cleans up retired configuration, constructs the
 coordinator, stores it in `entry.runtime_data`, and publishes an initial snapshot.
@@ -69,24 +70,24 @@ top-up while monitoring continues.
 
 | Action | What changes inside HEMS |
 | --- | --- |
-| Enable **Automatic management** | The fleet arms ready batteries. Arming requires fresh battery power and charge readings, Self Consumption mode, a range that supports a 0 W cap, and a verified write binding. The fleet saves the switch as on once at least one battery is armed and retries other batteries as readings return. |
+| Enable **Automatic management** | The fleet arms ready batteries. Arming requires fresh battery power and charge readings, Self Consumption mode, a range that supports a 0 W cap, and a verified write binding. The coordinator saves the switch as on once at least one battery is armed. The fleet retries other batteries as readings return. |
 | Set **Capacity protection** | The preference defaults to on. It affects discharge planning only while the fleet has armed batteries. The capacity forecast runs independently of this preference. |
-| Enable **Off-peak battery top-up** | The fleet saves the separate enable choice after `TopUpController` checks for the three batteries' RS485 controls. Starting a charge has additional checks, including a usable **Charge to SOC** entity. |
-| Edit a HEMS number | [number.py](number.py) sends battery targets and reserves to the fleet. The coordinator handles the quarter-hour target, which can change without losing the energy measured so far. Both apply settings without reloading. |
+| Enable **Off-peak battery top-up** | The coordinator saves the separate enable choice after `TopUpController` checks RS485 controls for every configured battery. Starting a charge has additional checks, including a usable **Charge to SOC** entity. |
+| Edit a HEMS number | [number.py](number.py) sends edits to the coordinator. It saves the value and applies it to the forecast or the fleet. The quarter-hour target can change without losing the energy measured so far. |
 | Change meter bindings or battery selection | The config flow reloads with the new bindings and saves both controls as off. |
 
 Turning on a battery control requires a direct Home Assistant administrator
 action. The saved automatic-management and top-up choices survive a restart or
-reload. The fleet resumes them through their normal readiness checks. Turning
+reload. The coordinator asks the fleet to restore them through the normal readiness checks. Turning
 off Automatic management alone leaves the separate top-up setting in effect.
 
-For example, the code can set `fleet.set_number(TOP_UP_TARGET, 50)` and call
-`fleet.enable_top_up()` to charge toward 50% off-peak. The fleet works on the
+For example, the code can set `coordinator.set_number(TOP_UP_TARGET, 50)` and call
+`coordinator.enable_top_up()` to charge toward 50% off-peak. The fleet works on the
 lowest-charged eligible battery first. `fleet.resume_self_consumption()` stops
 top-up and verifies the handoff of any battery HEMS was charging. The internal
-`fleet.set_max_discharge(1000)` command sets a combined 1,000 W ceiling for
+`coordinator.set_max_discharge(1000)` command sets a combined 1,000 W ceiling for
 automatic discharge. Lower installation and per-battery limits still apply.
-`fleet.start_automatic()` manages batteries already in Self Consumption.
+`fleet.arm_discharge()` arms batteries already in Self Consumption.
 
 ## Follow one evaluation
 
@@ -113,16 +114,16 @@ sequenceDiagram
     F-->>C: CapacityAssessment
     C->>B: Read fleet snapshot
     B->>HA: Read configured batteries
+    C->>B: Restore enabled controls
     B->>B: Resume saved controls where ready
     B-->>C: Fleet power reports
     C->>P: Calculate discharge using meter, forecast, and fleet power
     P-->>C: Discharge goal
-    C->>B: Apply discharge goal
+    C->>B: Apply discharge goal and limits
     B-->>C: Charge activity after discharge scheduling
     C->>P: Calculate charge request
     P-->>C: Charge request or stop
     C->>B: Apply current charge request
-    B-->>C: FleetObservation
     C->>HA: Publish HemsState to subscribed entities
 ```
 
@@ -131,7 +132,7 @@ sequenceDiagram
 | Record | What it represents |
 | --- | --- |
 | `Reading[T]` | A value and its source's `last_reported` timestamp. A repeated value can still be fresh. |
-| `FleetObservation` | The current battery readings, discharge plan, and recent native setting changes. |
+| `LiveControlResult` | The current discharge plan and the combined limit available to HEMS. |
 | `CapacityAssessment` | The current quarter's energy evidence, risk, projected import, and available budget. |
 | `FleetPower` and `ChargeActivity` | Power readbacks, eligibility, and active charge information supplied to household policy. |
 | `DischargeGoal` and `ChargeRequest` | A fleet watt target with allocation constraints, or a charge target with power and deadlines. An absent charge request tells the fleet to release any active charge. |
@@ -270,8 +271,8 @@ uses switch services for RS485 and `select.select_option` for mode changes.
 [ChargingPolicy](planning/charging.py) checks the off-peak window in Home
 Assistant's local time, usable meter evidence, and import headroom. It puts the
 deadline in the charge request so a charge expires even without another meter
-event. [TopUpController](control/top_up.py) executes the request once three batteries
-are idle in Self Consumption with zero discharge caps. It picks the lowest
+event. [TopUpController](control/top_up.py) executes the request once all configured
+batteries are idle in Self Consumption with zero discharge caps. It picks the lowest
 state of charge (SOC) and requests a step
 of up to five percentage points, rounded down to the battery's range and
 bounded by the household target. The configured defaults are **800 W** and
@@ -355,7 +356,7 @@ reported ceiling in place.
 | File | Responsibility |
 | --- | --- |
 | [\_\_init\_\_.py](__init__.py), [config_flow.py](config_flow.py) | Load the integration and validate its configured sources. |
-| [coordinator.py](coordinator.py) | Own the running components, listen to source entities, and publish evaluations. |
+| [coordinator.py](coordinator.py) | Own the running components and saved control preferences. Listen to source entities and publish evaluations. |
 | [telemetry/](telemetry/), [models/](models/) | Resolve Home Assistant entities, normalize readings, and define the records shared across the integration. |
 | [planning/capacity.py](planning/capacity.py), [planning/household.py](planning/household.py), [planning/charging.py](planning/charging.py) | Forecast grid import, calculate a fleet discharge goal, and authorize charging. |
 | [control/discharge_allocation.py](control/discharge_allocation.py) | Turn requested fleet watts into per-battery caps and choose the next safe cap change. |

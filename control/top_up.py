@@ -153,12 +153,20 @@ class TopUpController:
             return state.state
         return None
 
+    def _complete_bindings(self) -> dict[str, TopUpControls] | None:
+        bindings = self._telemetry.top_up_controls()
+        if bindings and bindings.keys() == self._telemetry.names.keys():
+            return bindings
+        return None
+
     def enable(self) -> None:
         if self.enabled:
             return
-        bindings = self._telemetry.top_up_controls()
-        if len(bindings) != 3:
-            raise HomeAssistantError("Enable the three RS485 charging entities on all batteries")
+        if not self._telemetry.names:
+            raise HomeAssistantError("Configure a Marstek battery in HEMS first")
+        bindings = self._complete_bindings()
+        if bindings is None:
+            raise HomeAssistantError("Enable the required RS485 charging entities on each configured battery")
         if self._closed:
             raise HomeAssistantError("HEMS is shutting down")
         self._bindings = bindings
@@ -209,8 +217,7 @@ class TopUpController:
             return
         if self._owned is None and any(b.soc_target is None for b in self._bindings.values()):
             # An entity enabled after HEMS startup can become ready without a toggle.
-            bindings = self._telemetry.top_up_controls()
-            if len(bindings) == 3:
+            if (bindings := self._complete_bindings()) is not None:
                 self._bindings = bindings
         # Taking control is explicit: when On, stop an existing override rather than
         # rejecting enable or assuming its power/mode already matches a HEMS charge.
@@ -236,43 +243,46 @@ class TopUpController:
             return
         request = frame.request
         target_soc = request.target_soc if request is not None else self.target_soc
+        if self._matches_bindings(frame) and all(
+            unit.soc is not None and target_soc <= unit.soc <= 100 for unit in frame.batteries
+        ):
+            self.status = f"All batteries at or above {target_soc}%"
+            return
+        if request is None or request.deadline(frame.now, starting=True) is None:
+            self.status = AWAITING_CHARGE_REQUEST
+            return
+
         choice = next_battery(frame.batteries, target_soc)
         if (
             choice is None
-            and len(frame.batteries) == 3
-            and all(b.soc is not None for b in frame.batteries)
-        ):
-            self.status = f"All batteries at or above {target_soc}%"
-        elif request is None or request.deadline(frame.now, starting=True) is None:
-            self.status = AWAITING_CHARGE_REQUEST
-        elif (
-            choice is None
             or not self._fleet_idle(frame)
-            or self._resume_after is not None
-            and frame.now < self._resume_after
+            or self._resume_after is not None and frame.now < self._resume_after
         ):
             self.status = "Waiting for batteries to be idle"
-        else:
-            key, goal = choice
-            native = top_up_soc_range(self._hass, self._bindings[key], frame.now)
-            if native is None:
-                self.status = "Waiting for Marstek Charge to SOC; enable it on each battery"
-                return
-            goal = native.below(goal)
-            if goal is None or goal <= frame.battery(key).soc:
-                self.status = "Top-up target is outside the battery's Charge to SOC range"
-                return
-            self._session_charge_w = request.power_w
-            self._owned = key
-            self.status = "Starting top-up"
-            self._task = self._hass.async_create_background_task(
-                self._run(key, goal), "HEMS off-peak battery top-up"
-            )
+            return
+
+        key, goal = choice
+        native = top_up_soc_range(self._hass, self._bindings[key], frame.now)
+        if native is None:
+            self.status = "Waiting for Marstek Charge to SOC; enable it on each battery"
+            return
+        goal = native.below(goal)
+        if goal is None or goal <= frame.battery(key).soc:
+            self.status = "Top-up target is outside the battery's Charge to SOC range"
+            return
+        self._session_charge_w = request.power_w
+        self._owned = key
+        self.status = "Starting top-up"
+        self._task = self._hass.async_create_background_task(
+            self._run(key, goal), "HEMS off-peak battery top-up"
+        )
+
+    def _matches_bindings(self, frame: TopUpFrame) -> bool:
+        return bool(self._bindings) and self._bindings.keys() == {unit.key for unit in frame.batteries}
 
     def _fleet_idle(self, frame: TopUpFrame, charging: str | None = None) -> bool:
-        return len(frame.batteries) == len(self._bindings) == 3 and all(
-            unit.key in self._bindings
-            and (
+        return self._matches_bindings(frame) and all(
+            (
                 unit.key == charging
                 or self._value(self._bindings[unit.key].control, frame.now) == "off"
             )

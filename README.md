@@ -24,7 +24,7 @@ existing HEMS integration entry and replace the old code directory as a whole.
 1. Open **Settings → Devices & services → Add integration** and select **HEMS**.
 2. Select **Grid power** (positive for import) and **Total electricity
    imported** (a cumulative energy counter) from the same meter.
-3. For battery control, select exactly three compatible Marstek devices from
+3. For battery control, select one or more compatible Marstek devices from
    the Marstek Venus Modbus integration (`marstek_modbus`). Leave the battery
    selection empty for meter-only monitoring.
 4. Use the integration options to add measured solar production or appliance

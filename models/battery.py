@@ -4,7 +4,8 @@ Separates observed state from desired targets and proposed setting changes.
 Telemetry, planning and control use these records without HA service payloads.
 """
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from math import isfinite
@@ -18,6 +19,18 @@ EMERGENCY_SOC = 10
 IDLE_W = 30
 DISCHARGE_STOP_TOLERANCE_W = 5
 TOP_UP_PENDING = "off_peak_top_up_pending"
+
+
+@dataclass(frozen=True, slots=True)
+class DischargeLimits:
+    """Fleet and per-battery constraints for discharge allocation."""
+
+    site_w: int = FLEET_LIMIT_W
+    unit_w: Mapping[str, int] = field(default_factory=dict)
+    minimum_soc: Mapping[str, int] = field(default_factory=dict)
+
+    def unit_limit(self, key: str) -> int:
+        return min(UNIT_LIMIT_W, self.site_w, self.unit_w.get(key, UNIT_LIMIT_W))
 
 
 class WorkMode(StrEnum):
@@ -226,7 +239,6 @@ class LiveControlResult:
 class FleetStatus:
     """Fleet facts needed to explain battery control in Home Assistant."""
 
-    automatic_enabled: bool
     configured: bool
     waiting_for_readbacks: bool
     write_pending: bool

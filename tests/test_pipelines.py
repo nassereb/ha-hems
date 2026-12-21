@@ -10,13 +10,13 @@ from unittest.mock import Mock, patch
 from ha_boundaries import home_assistant_boundaries
 from hems.const import CAPACITY_PROTECTION, OFF_PEAK_TOP_UP, TOP_UP_TARGET
 from hems.models.battery import (
-    Battery, Capabilities, FleetPower, FleetSnapshot, NativeRange, available_discharge_power,
+    Battery, Capabilities, DischargeLimits, FleetPower, FleetSnapshot, NativeRange, available_discharge_power,
     Strategy, WorkMode,
 )
 from hems.models.readings import MeterSnapshot, Reading
 from hems.planning.household import discharge_goal
 from hems.control.discharge_allocation import allocate_discharge
-from hems.settings import BatteryPolicy, DischargeLimits
+from hems.settings import BatteryPolicy, discharge_limits
 from hems.planning.capacity import Risk
 from hems.models.battery import DischargeCommand
 from hems.models.battery import LiveControlResult
@@ -94,8 +94,7 @@ class DischargeHarness:
             names=dict.fromkeys(battery_keys),
         )):
             self.fleet = FleetBMS(
-                SimpleNamespace(), SimpleNamespace(options=options()), recheck_discharge=Mock(),
-                changed=Mock(), refresh=Mock(),
+                SimpleNamespace(), battery_keys, recheck_discharge=Mock(), changed=Mock(),
             )
 
     def frame(self, *, now, capacity, grid, counter, fleet, executor):
@@ -114,7 +113,6 @@ class DischargeHarness:
                 if unit.key in executor.owned_capacity
             }
         fleet._top_up = top_up
-        fleet._entry.options = self.options()
         return fleet, fleet._fleet_snapshot(scenario.now, scenario.batteries)
 
     def observe(self, frame, executor, top_up):
@@ -122,11 +120,13 @@ class DischargeHarness:
             frame = DischargeScenario(now=NOW, batteries=())
         fleet, snapshot = self.setup(frame, executor, top_up)
         goal = frame.request(fleet.discharge_power(snapshot), self.options(), self.local_tz) if fleet.discharge_active else None
-        return fleet.apply_discharge(snapshot, goal)
+        return fleet.apply_discharge(snapshot, goal, discharge_limits(self.options()))
 
     def candidate(self, frame, executor, top_up):
         fleet, snapshot = self.setup(frame, executor, top_up)
-        fleet._recheck_discharge = lambda now, power: frame.request(power, self.options(), self.local_tz)
+        fleet._recheck_discharge = lambda now, power: (
+            frame.request(power, self.options(), self.local_tz), discharge_limits(self.options()),
+        )
         return fleet._candidate(snapshot)
 
 

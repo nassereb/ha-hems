@@ -21,7 +21,7 @@ from hems.settings import number_value
 with home_assistant_boundaries():
     from hems.control.top_up import AWAITING_CHARGE_REQUEST
     from hems.coordinator import HemsCoordinator
-    from hems.telemetry.marstek import MarstekTelemetry
+    from hems.telemetry.marstek import MarstekTelemetry, valid_battery_selection
 
 
 BINDINGS = {
@@ -48,6 +48,18 @@ def state(value, unit=None, *, reported=NOW, **attributes):
 
 
 class TelemetryTests(unittest.IsolatedAsyncioTestCase):
+    def test_battery_selection_uses_compatibility_instead_of_fleet_size(self):
+        incomplete = {key: value for key, value in ROLES.items() if key != 'max_discharge_power'}
+        with patch(
+            'hems.telemetry.marstek.roles',
+            side_effect=lambda hass, device: incomplete if device == 'missing_cap' else ROLES,
+        ):
+            for size in (0, 1, 2, 3, 5):
+                with self.subTest(size=size):
+                    self.assertTrue(valid_battery_selection(self.hass, [str(i) for i in range(size)]))
+            self.assertFalse(valid_battery_selection(self.hass, ['0', '0']))
+            self.assertFalse(valid_battery_selection(self.hass, ['0', 'missing_cap']))
+
     def setUp(self):
         patches = [
             patch('hems.telemetry.marstek.roles', return_value=ROLES),
@@ -180,7 +192,7 @@ class TelemetryTests(unittest.IsolatedAsyncioTestCase):
             'charging_cutoff_capacity': 'number.renamed_general_cutoff',
         }
         with patch('hems.telemetry.marstek.roles', return_value=charging):
-            telemetry = MarstekTelemetry(self.hass, OPTIONS)
+            telemetry = MarstekTelemetry(self.hass, OPTIONS['battery_devices'])
             controls = telemetry.top_up_controls()['battery']
             self.assertEqual(controls.soc_target, 'number.renamed_target')
             self.assertIn('number.renamed_target', telemetry.entity_ids)
@@ -202,8 +214,8 @@ class TelemetryTests(unittest.IsolatedAsyncioTestCase):
             entry.options = options
             return True
         self.hass.config_entries = SimpleNamespace(async_update_entry=Mock(side_effect=save))
-        coordinator.fleet.set_number('top_up_charge_power_w', 500)
-        coordinator.fleet.set_number('top_up_target_soc', 50)
+        coordinator.set_number('top_up_charge_power_w', 500)
+        coordinator.set_number('top_up_target_soc', 50)
         self.assertEqual(coordinator.config_entry.options['top_up_charge_power_w'], 500)
         self.assertEqual(coordinator.fleet.top_up_attributes()['configured_charge_power_w'], 500)
         self.assertEqual(coordinator.fleet.top_up_attributes()['target_charge_pct'], 50)
@@ -264,21 +276,21 @@ class TelemetryTests(unittest.IsolatedAsyncioTestCase):
             patch('hems.control.executor.dt_util.utcnow', return_value=NOW),
         ):
             coordinator = HemsCoordinator(self.hass, entry)
-            coordinator.fleet.start_automatic()
-            coordinator.fleet.set_max_discharge(1000)
+            coordinator.start_automatic()
+            coordinator.set_max_discharge(1000)
             self.assertEqual(coordinator.data.live.authorized_discharge_w, 1000)
             self.assertEqual(
                 [target.discharge_w for target in coordinator.data.live.plan.targets], [800, 200, 0],
             )
 
             entry.options = {**entry.options, 'discharge_limits': {'site_w': 900}}
-            coordinator.fleet.set_max_discharge(1000)
+            coordinator.set_max_discharge(1000)
             self.assertEqual(coordinator.data.live.authorized_discharge_w, 900)
             self.assertEqual(
                 [target.discharge_w for target in coordinator.data.live.plan.targets], [800, 100, 0],
             )
 
-            coordinator.fleet.set_max_discharge(0)
+            coordinator.set_max_discharge(0)
             self.assertEqual(coordinator.data.live.authorized_discharge_w, 0)
             self.assertTrue(all(target.discharge_w == 0 for target in coordinator.data.live.plan.targets))
 
@@ -319,8 +331,8 @@ class TelemetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(native.busy)
         self.assertIsNone(native.discharge_request)
 
-        fleet.stop_automatic(include_top_up=False)
-        fleet.start_automatic()
+        coordinator.stop_automatic()
+        coordinator.start_automatic()
         self.assertTrue(fleet.discharge_active)
 
         now += timedelta(seconds=1)
@@ -354,7 +366,7 @@ class TelemetryTests(unittest.IsolatedAsyncioTestCase):
             entry.options = options
             return True
         self.hass.config_entries = SimpleNamespace(async_update_entry=Mock(side_effect=save))
-        coordinator.fleet.set_number('peak_soc_reserve', 30)
+        coordinator.set_number('peak_soc_reserve', 30)
         reloaded = HemsCoordinator(self.hass, coordinator.config_entry)
         self.assertEqual(number_value(reloaded.config_entry.options, 'peak_soc_reserve'), 30)
         self.assertFalse(reloaded.fleet.discharge_active)
@@ -367,14 +379,14 @@ class TelemetryTests(unittest.IsolatedAsyncioTestCase):
         self.states['sensor.custom_grid'] = state('700', 'W')
         self.states['sensor.custom_soc'] = state('72', '%')
         frame = coordinator.fleet._read_fleet(NOW)
-        goal = coordinator._recheck_discharge(NOW, coordinator.fleet.discharge_power(frame))
+        goal, _ = coordinator._recheck_discharge(NOW, coordinator.fleet.discharge_power(frame))
         self.assertEqual(goal.watts, 700)
         self.assertEqual(frame.batteries[0].soc, 72)
         self.assertIs(coordinator.data, published)
         self.assertEqual(published.meter.power.value, -800)
         self.states.pop('sensor.custom_import')
         self.assertEqual(
-            coordinator._recheck_discharge(NOW, coordinator.fleet.discharge_power(frame)).strategy.value,
+            coordinator._recheck_discharge(NOW, coordinator.fleet.discharge_power(frame))[0].strategy.value,
             'degraded',
         )
 

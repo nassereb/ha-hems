@@ -14,13 +14,12 @@ from ..models.battery import (
     BatteryPlan,
     DischargeCommand,
     DischargeGoal,
+    DischargeLimits,
     FleetSnapshot,
     Strategy,
     Target,
     available_discharge_power,
 )
-from ..settings import DischargeLimits
-
 def _discharge_reserve(battery: Battery, limits: DischargeLimits, reserve: int) -> int:
     cutoff = battery.discharge_cutoff
     native = battery.capabilities.discharge_soc

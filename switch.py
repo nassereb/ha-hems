@@ -45,20 +45,20 @@ class HouseholdSwitch(CoordinatorEntity[HemsCoordinator], SwitchEntity):
     @property
     def is_on(self) -> bool:
         if self._key == AUTOMATIC_MANAGEMENT:
-            return self.coordinator.fleet.automatic_enabled
+            return self.coordinator.automatic_enabled
         return self.coordinator.config_entry.options.get(self._key, True)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         await async_require_admin(self.hass, self._context)
         if self._key == AUTOMATIC_MANAGEMENT:
-            self.coordinator.fleet.start_automatic()
+            self.coordinator.start_automatic()
         else:
             self.coordinator.set_discharge_preference(self._key, True)
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         if self._key == AUTOMATIC_MANAGEMENT:
-            self.coordinator.fleet.stop_automatic(include_top_up=False)
+            self.coordinator.stop_automatic()
         else:
             await async_require_admin(self.hass, self._context)
             self.coordinator.set_discharge_preference(self._key, False)
@@ -85,17 +85,21 @@ class OffPeakTopUpSwitch(CoordinatorEntity[HemsCoordinator], SwitchEntity):
 
     @property
     def is_on(self) -> bool:
-        return self.coordinator.fleet.top_up_enabled
+        return self.coordinator.top_up_enabled
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        return {"status": self.coordinator.top_up_status, **self.coordinator.fleet.top_up_attributes()}
+        return {
+            "status": self.coordinator.top_up_status,
+            "resets_on_restart": False,
+            **self.coordinator.fleet.top_up_attributes(),
+        }
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         await async_require_admin(self.hass, self._context)
-        self.coordinator.fleet.enable_top_up()
+        self.coordinator.enable_top_up()
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        self.coordinator.fleet.resume_self_consumption()
+        self.coordinator.disable_top_up()
         self.async_write_ha_state()

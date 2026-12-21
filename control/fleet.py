@@ -1,27 +1,21 @@
 """Apply household battery goals across the configured Marstek fleet."""
 
 from collections import deque
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
-from ..const import (
-    AUTOMATIC_MANAGEMENT, BATTERY_MAX_AGE, OFF_PEAK_TOP_UP, TOP_UP_POWER, TOP_UP_TARGET,
-)
+from ..const import BATTERY_MAX_AGE
 from ..models.battery import (
-    Battery, BatteryPlan, Capabilities, DischargeCommand, DischargeGoal, FleetPower,
+    Battery, BatteryPlan, Capabilities, DischargeCommand, DischargeGoal, DischargeLimits, FleetPower,
     FleetSnapshot, FleetStatus, LiveControlResult, NativeSettingChange, Setting,
     WorkMode, available_discharge_power,
 )
 from ..models.charging import ChargeActivity, ChargeRequest
-from ..settings import (
-    FLEET_MAX_DISCHARGE, FLEET_MAX_DISCHARGE_SETTING, NUMBERS, DischargeLimits,
-    number_value, update_number,
-)
 from ..telemetry.marstek import MarstekTelemetry
 from .discharge_allocation import allocate_discharge
 from .executor import NativeExecutor
@@ -29,18 +23,7 @@ from .marstek_adapter import MarstekServiceAdapter
 from .top_up import AWAITING_CHARGE_REQUEST, TopUpController, TopUpFrame
 
 if TYPE_CHECKING:
-    from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import Event, EventStateChangedData, HomeAssistant
-
-
-
-@dataclass(frozen=True, slots=True)
-class FleetObservation:
-    """Fleet readings and control results for the current household evaluation."""
-
-    batteries: tuple[Battery, ...]
-    live: LiveControlResult
-    native_setting_changes: tuple[NativeSettingChange, ...]
 
 
 class FleetBMS:
@@ -52,29 +35,22 @@ class FleetBMS:
     def __init__(
         self,
         hass: HomeAssistant,
-        entry: ConfigEntry,
+        device_ids: Iterable[str],
         *,
-        recheck_discharge: Callable[[datetime, FleetPower], DischargeGoal],
+        recheck_discharge: Callable[[datetime, FleetPower], tuple[DischargeGoal, DischargeLimits]],
         changed: Callable[[], None],
-        refresh: Callable[[], None],
     ) -> None:
-        self._hass = hass
-        self._entry = entry
-        self._telemetry = MarstekTelemetry(hass, entry.options)
+        self._telemetry = MarstekTelemetry(hass, device_ids)
         self._adapter = MarstekServiceAdapter(hass, self._telemetry)
-        self._top_up = TopUpController(
-            hass, self._telemetry, self._adapter, changed,
-            charge_w=number_value(entry.options, TOP_UP_POWER),
-            target_soc=number_value(entry.options, TOP_UP_TARGET),
-        )
+        self._top_up = TopUpController(hass, self._telemetry, self._adapter, changed)
         self._native = NativeExecutor(hass, self._adapter, self._authorize_discharge, self._discharge_finished)
         self._recheck_discharge = recheck_discharge
         self._changed = changed
-        self._refresh = refresh
         self._armed: set[str] = set()
         self._owned_support: set[str] = set()
         self._last_confirmed_w: dict[str, int] = {}
-        self._observation: FleetObservation | None = None
+        self._batteries: tuple[Battery, ...] = ()
+        self._plan: BatteryPlan | None = None
         self._last_readbacks: dict[str, Battery] = {}
         self._native_setting_changes: deque[NativeSettingChange] = deque(maxlen=8)
         self._closed = False
@@ -103,36 +79,21 @@ class FleetBMS:
             "configured_charge_power_w": top_up.configured_charge_w,
             "active_charge_power_w": top_up.charge_w if top_up.engaged else None,
             "native_target_charge_pct": top_up.native_target_soc,
-            "resets_on_restart": False,
         }
 
     def last_readback(self, key: str) -> Battery | None:
         return self._last_readbacks.get(key)
 
-    def set_number(self, key: str, value: float) -> None:
-        """Set a fleet-wide top-up target, charging power, or discharge reserve."""
-        options = update_number(self._entry.options, key, value)
-        charge_w = NUMBERS[TOP_UP_POWER].validate(number_value(options, TOP_UP_POWER))
-        target_soc = NUMBERS[TOP_UP_TARGET].validate(number_value(options, TOP_UP_TARGET))
-        if self._hass.config_entries.async_update_entry(self._entry, options=options):
-            self._top_up.configure(charge_w, target_soc=target_soc)
-            self._refresh()
-
-    def set_max_discharge(self, watts: int) -> None:
-        """Set the combined discharge ceiling for automatic management."""
-        limit = FLEET_MAX_DISCHARGE_SETTING.validate(watts)
-        options = {**self._entry.options, FLEET_MAX_DISCHARGE: limit}
-        if self._hass.config_entries.async_update_entry(self._entry, options=options):
-            self._refresh()
+    def configure_charge(self, power_w: int, target_soc: int) -> None:
+        self._top_up.configure(power_w, target_soc=target_soc)
 
     def observe_batteries(self, now: datetime) -> FleetSnapshot:
-        """Read the fleet and restore enabled controls as batteries become ready."""
+        """Read the fleet and retain its last usable readbacks for diagnostics."""
         frame = self._read_fleet(now)
+        self._batteries = frame.batteries
         for battery in frame.batteries:
             if battery.ac is not None and battery.soc is not None and battery.mode is not None:
                 self._last_readbacks[battery.key] = battery
-        if not self._closed:
-            self._resume_saved_controls()
         return frame
 
     def charge_activity(self, frame: FleetSnapshot) -> ChargeActivity:
@@ -142,16 +103,13 @@ class FleetBMS:
         busy = self._native.busy
         self._top_up.observe(TopUpFrame(frame.now, frame.batteries, busy, request))
 
-    def record(self, frame: FleetSnapshot, live: LiveControlResult) -> FleetObservation:
-        self._observation = FleetObservation(
-            frame.batteries, live, tuple(self._native_setting_changes),
-        )
-        return self._observation
+    @property
+    def native_setting_changes(self) -> tuple[NativeSettingChange, ...]:
+        return tuple(self._native_setting_changes)
 
     def apply_discharge(
-        self, frame: FleetSnapshot, goal: DischargeGoal | None,
+        self, frame: FleetSnapshot, goal: DischargeGoal | None, limits: DischargeLimits,
     ) -> LiveControlResult:
-        limits = DischargeLimits.from_options(self._entry.options)
         plan = None
         if self.discharge_active and goal is not None:
             can_schedule = not self._closed and not self._native.busy
@@ -161,9 +119,10 @@ class FleetBMS:
             if can_schedule and candidate is not None:
                 unit = next(unit for unit in frame.batteries if unit.key == candidate.battery)
                 self._native.schedule(frame.now, candidate, unit.max_discharge_w)
+        self._plan = plan if self.discharge_active else None
         return LiveControlResult(
             armed=self.discharge_active,
-            plan=plan if self.discharge_active else None,
+            plan=self._plan,
             authorized_discharge_w=min(
                 sum(limits.unit_limit(key) for key in self._armed), limits.site_w,
             ),
@@ -203,8 +162,7 @@ class FleetBMS:
         return plan, command
 
     def _candidate(self, frame: FleetSnapshot) -> DischargeCommand | None:
-        goal = self._recheck_discharge(frame.now, self.discharge_power(frame))
-        limits = DischargeLimits.from_options(self._entry.options)
+        goal, limits = self._recheck_discharge(frame.now, self.discharge_power(frame))
         return self._allocate(frame, goal, limits)[1]
 
     def _authorize_discharge(self, now: datetime, command: DischargeCommand) -> bool:
@@ -256,41 +214,24 @@ class FleetBMS:
         self.close()
         await self._native.async_close()
 
-    def _save_enabled(self, key: str, enabled: bool) -> None:
-        if self._entry.options.get(key) is enabled:
-            return
-        self._hass.config_entries.async_update_entry(
-            self._entry, options={**self._entry.options, key: enabled}
-        )
-
-    @property
-    def automatic_enabled(self) -> bool:
-        return self._entry.options.get(AUTOMATIC_MANAGEMENT, False) is True
-
-    @property
-    def top_up_enabled(self) -> bool:
-        return self._entry.options.get(OFF_PEAK_TOP_UP, False) is True
-
     def enable_top_up(self) -> None:
-        """Enable scheduled charging toward the configured fleet target."""
+        """Prepare the fleet to execute charge requests."""
         self._top_up.enable()
-        self._save_enabled(OFF_PEAK_TOP_UP, True)
-        self._refresh()
 
     def resume_self_consumption(self) -> None:
         """Stop top-up and verify release of any HEMS charging override."""
         self._top_up.disable()
-        self._save_enabled(OFF_PEAK_TOP_UP, False)
-        self._refresh()
 
-    def _resume_saved_controls(self) -> None:
-        """Keep ready batteries managed while the household control is enabled."""
-        if self.automatic_enabled and not self._native.busy:
+    def restore_controls(self, *, discharge: bool, top_up: bool) -> None:
+        """Retry requested controls when batteries become ready."""
+        if self._closed:
+            return
+        if discharge and not self._native.busy:
             try:
-                self.start_automatic()
+                self.arm_discharge()
             except HomeAssistantError:
                 pass  # The next observation retries without bypassing arming checks.
-        if self.top_up_enabled and not self._top_up.enabled:
+        if top_up and not self._top_up.enabled:
             try:
                 self._top_up.enable()
             except HomeAssistantError as err:
@@ -312,8 +253,8 @@ class FleetBMS:
     def discharge_request(self) -> DischargeCommand | None:
         return self._native.discharge_request
 
-    def start_automatic(self) -> None:
-        """Enable discharge management once a configured battery is ready."""
+    def arm_discharge(self) -> None:
+        """Arm ready batteries and require at least one available unit."""
         failure = None
         for key in self._telemetry.names:
             if key in self._armed:
@@ -324,7 +265,6 @@ class FleetBMS:
                 failure = err
         if not self.discharge_active:
             raise HomeAssistantError(str(failure or "Configure a Marstek battery in HEMS first"))
-        self._save_enabled(AUTOMATIC_MANAGEMENT, True)
 
     def _arm(self, key: str) -> None:
         if self._closed or self._native.discharge_request is not None:
@@ -342,21 +282,15 @@ class FleetBMS:
         self._armed.add(key)
         self._changed()
 
-    def stop_automatic(self, *, include_top_up: bool = True) -> None:
-        """Relinquish discharge authority; Stop HEMS also releases its own top-up."""
-        self._save_enabled(AUTOMATIC_MANAGEMENT, False)
+    def disarm_discharge(self) -> None:
+        """Relinquish control of the fleet's discharge caps."""
         self._armed.clear()
         self._owned_support.clear()
-        if include_top_up:
-            self.resume_self_consumption()
-        else:
-            self._refresh()
+        self._plan = None
 
     def status(self) -> FleetStatus:
         """Return battery control state for presentation by HEMS."""
-        state = self._observation
         return FleetStatus(
-            automatic_enabled=self.automatic_enabled,
             configured=bool(self._telemetry.names),
             waiting_for_readbacks=self._native.waiting_for_readbacks,
             write_pending=self._native.discharge_request is not None,
@@ -365,6 +299,6 @@ class FleetBMS:
             top_up_enabled=self._top_up.enabled,
             top_up_engaged=self._top_up.engaged,
             top_up_status=self._top_up.status,
-            plan=state.live.plan if state is not None else None,
-            batteries=state.batteries if state is not None else (),
+            plan=self._plan,
+            batteries=self._batteries,
         )

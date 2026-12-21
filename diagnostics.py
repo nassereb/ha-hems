@@ -63,14 +63,14 @@ def battery_strategy(status: FleetStatus) -> str:
     return status.plan.strategy.value if status.plan is not None else "waiting"
 
 
-def battery_control_status(status: FleetStatus) -> str:
+def battery_control_status(status: FleetStatus, *, automatic_enabled: bool) -> str:
     plan = status.plan
     if _show_top_up(status):
         return status.top_up_status
-    if status.automatic_enabled and status.waiting_for_readbacks:
+    if automatic_enabled and status.waiting_for_readbacks:
         return "Waiting for fresh battery readings"
     if not status.armed:
-        if status.automatic_enabled:
+        if automatic_enabled:
             return "Waiting for a battery in Self Consumption with fresh readings"
         if not status.configured:
             return "Connect your batteries in HEMS setup"
@@ -138,7 +138,7 @@ def summary(coordinator: HemsCoordinator) -> dict:
         "live_readiness": "armed" if state.live.armed else "blocked",
         "capacity_risk": state.capacity.risk.value,
         "battery_strategy": battery_strategy(control),
-        "decision_reason": battery_control_status(control),
+        "decision_reason": battery_control_status(control, automatic_enabled=coordinator.automatic_enabled),
         "last_successful_evaluation": state.last_success.isoformat()
         if state.last_success
         else None,

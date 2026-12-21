@@ -10,6 +10,7 @@ from unittest.mock import patch
 from ha_boundaries import home_assistant_boundaries
 from test_pipelines import UNIT
 from hems.models.battery import BatteryPlan, DischargeCommand, FleetStatus, LiveControlResult, Strategy
+from hems.models.readings import Reading
 
 
 def load_sensor():
@@ -61,6 +62,26 @@ def load_sensor():
 
 
 class SensorTests(unittest.TestCase):
+    def test_fleet_totals_use_the_configured_batteries(self):
+        sensor = load_sensor()
+        metrics = {entry.key: entry.value for entry in sensor.SENSORS}
+        sample = tuple(
+            replace(UNIT, key=str(i), soc=20 + 10 * i, ac=Reading(100 * (i - 1), UNIT.ac.reported_at))
+            for i in range(5)
+        )
+        for size, charge, discharge, soc in (
+            (0, None, None, None), (1, 100, 0, 20), (2, 100, 0, 25), (5, 100, 600, 40),
+        ):
+            with self.subTest(size=size):
+                state = SimpleNamespace(fleet=sample[:size])
+                self.assertEqual(metrics['fleet_charge'](state), charge)
+                self.assertEqual(metrics['fleet_discharge'](state), discharge)
+                self.assertEqual(metrics['fleet_soc'](state), soc)
+
+        state = SimpleNamespace(fleet=(sample[0], replace(sample[1], ac=None, soc=None)))
+        for metric in ('fleet_charge', 'fleet_discharge', 'fleet_soc'):
+            self.assertIsNone(metrics[metric](state))
+
     def test_battery_management_keeps_requested_and_confirmed_limits_separate(self):
         sensor = load_sensor()
         description = next(d for d in sensor.SENSORS if d.key == 'battery_management')
@@ -85,13 +106,13 @@ class SensorTests(unittest.TestCase):
         self.assertTrue(description.entity_registry_enabled_default)
         self.assertIsNone(description.entity_category)
         state = FleetStatus(
-            automatic_enabled=False, configured=True, waiting_for_readbacks=False, write_pending=False,
+            configured=True, waiting_for_readbacks=False, write_pending=False,
             armed=frozenset(), owned_support=frozenset(), top_up_enabled=False, top_up_engaged=False,
             top_up_status='Off', plan=None, batteries=(),
         )
         manager = SimpleNamespace(status=lambda: state, names={})
         coordinator = SimpleNamespace(
-            fleet=manager, top_up_status='Waiting for grid headroom',
+            fleet=manager, top_up_status='Waiting for grid headroom', battery_control_status='Charging',
             data=SimpleNamespace(live=LiveControlResult(), fleet=(), native_setting_changes=()),
         )
         entity = sensor.HemsSensor(SimpleNamespace(entry_id='office', runtime_data=coordinator), description)

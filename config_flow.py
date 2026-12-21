@@ -41,7 +41,7 @@ from .telemetry.marstek import (
     BATTERY_DEVICES,
     MARSTEK,
     discover_devices,
-    has_battery_bindings,
+    valid_battery_selection,
 )
 
 
@@ -112,7 +112,7 @@ class HemsConfigFlow(ConfigFlow, domain=DOMAIN):
             mapping = {key: value for key, value in user_input.items() if key in METER_INPUTS}
             devices = user_input.get(BATTERY_DEVICES) or []
             errors = self._validate(mapping)
-            if not _valid_fleet(self.hass, devices):
+            if not valid_battery_selection(self.hass, devices):
                 errors[BATTERY_DEVICES] = "invalid_fleet"
             if not errors:
                 await self.async_set_unique_id(DOMAIN)
@@ -151,7 +151,7 @@ class HemsConfigFlow(ConfigFlow, domain=DOMAIN):
             }
         if current is None:
             current = _meter_suggestions(self.hass)
-            if step == "user" and len(devices := discover_devices(self.hass)) == 3:
+            if step == "user" and (devices := discover_devices(self.hass)):
                 current[BATTERY_DEVICES] = devices
         return self.async_show_form(
             step_id=step,
@@ -207,14 +207,6 @@ def _battery_selector() -> DeviceSelector:
     return DeviceSelector(DeviceSelectorConfig(filter={"integration": MARSTEK}, multiple=True))
 
 
-def _valid_fleet(hass: HomeAssistant, devices: list[str]) -> bool:
-    if not devices:
-        return True
-    return len(set(devices)) == len(devices) == 3 and all(
-        has_battery_bindings(hass, device) for device in devices
-    )
-
-
 class HemsOptionsFlow(OptionsFlowWithReload):
     """Edit battery, solar, and appliance selections."""
 
@@ -241,7 +233,7 @@ class HemsOptionsFlow(OptionsFlowWithReload):
             current = user_input
         else:
             current = dict(self.config_entry.options)
-            if BATTERY_DEVICES not in current and len(devices := discover_devices(self.hass)) == 3:
+            if BATTERY_DEVICES not in current and (devices := discover_devices(self.hass)):
                 current[BATTERY_DEVICES] = devices
         load_editors = {}
         selected_loads = current.get(LOAD_SOURCES, {})
@@ -282,7 +274,7 @@ class HemsOptionsFlow(OptionsFlowWithReload):
     def _validate_bindings(self, data: Mapping[str, Any]) -> dict[str, str]:
         devices = data.get(BATTERY_DEVICES) or []
         errors: dict[str, str] = {}
-        if not _valid_fleet(self.hass, devices):
+        if not valid_battery_selection(self.hass, devices):
             errors[BATTERY_DEVICES] = "invalid_fleet"
         registry = er.async_get(self.hass)
         seen = set(self.config_entry.data.values())

@@ -6,12 +6,12 @@ Used by configuration forms, number entities and discharge planning.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, tzinfo
 from math import isfinite
 from typing import Any
 
-from .models.battery import EMERGENCY_SOC, FLEET_LIMIT_W, UNIT_LIMIT_W
+from .models.battery import EMERGENCY_SOC, FLEET_LIMIT_W, DischargeLimits
 from .const import (
     CAPACITY_TARGET, DEFAULT_CAPACITY_TARGET_W, DEFAULT_TOP_UP_POWER_W,
     MAX_TOP_UP_POWER_W, TOP_UP_POWER, DEFAULT_TOP_UP_TARGET_SOC, TOP_UP_TARGET,
@@ -63,24 +63,11 @@ FLEET_MAX_DISCHARGE = "fleet_max_discharge_w"
 FLEET_MAX_DISCHARGE_SETTING = NumberSetting(FLEET_LIMIT_W, 0, FLEET_LIMIT_W, "W")
 
 
-@dataclass(frozen=True, slots=True)
-class DischargeLimits:
-    """Default limits with any stricter installation settings retained on upgrade."""
-
-    site_w: int = FLEET_LIMIT_W
-    unit_w: Mapping[str, int] = field(default_factory=dict)
-    minimum_soc: Mapping[str, int] = field(default_factory=dict)
-
-    @classmethod
-    def from_options(cls, options: Mapping[str, Any]) -> DischargeLimits:
-        limits = cls(**options.get(DISCHARGE_LIMITS, {}))
-        requested = FLEET_MAX_DISCHARGE_SETTING.validate(
-            options.get(FLEET_MAX_DISCHARGE, FLEET_LIMIT_W)
-        )
-        return replace(limits, site_w=requested) if requested < limits.site_w else limits
-
-    def unit_limit(self, key: str) -> int:
-        return min(UNIT_LIMIT_W, self.site_w, self.unit_w.get(key, UNIT_LIMIT_W))
+def discharge_limits(options: Mapping[str, Any]) -> DischargeLimits:
+    """Read limits while retaining any stricter installation settings."""
+    limits = DischargeLimits(**options.get(DISCHARGE_LIMITS, {}))
+    requested = FLEET_MAX_DISCHARGE_SETTING.validate(options.get(FLEET_MAX_DISCHARGE, FLEET_LIMIT_W))
+    return replace(limits, site_w=min(requested, limits.site_w))
 
 
 @dataclass(frozen=True, slots=True)

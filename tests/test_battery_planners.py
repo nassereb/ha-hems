@@ -6,10 +6,10 @@ from datetime import timedelta
 import unittest
 
 from test_pipelines import NOW, UNIT, FRAME, PEAK_RISK, evaluate_discharge
-from hems.models.battery import NativeRange, Strategy
+from hems.models.battery import DischargeLimits, NativeRange, Strategy
 from hems.models.readings import Reading
 from hems.planning.capacity import Risk
-from hems.settings import BatteryPolicy, DischargeLimits, update_number
+from hems.settings import BatteryPolicy, update_number
 from hems.models.battery import DischargeCommand
 
 

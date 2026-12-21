@@ -26,7 +26,7 @@ from .models.battery import Strategy, WorkMode
 from .planning.capacity import CapacityAssessment, EnergySource, Risk
 from .const import DOMAIN
 from .coordinator import HemsCoordinator, HemsState
-from .diagnostics import battery_control_status, battery_strategy, readback, summary, unit_status
+from .diagnostics import battery_strategy, readback, summary, unit_status
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -70,15 +70,15 @@ def _power_metric(
 
 
 def _fleet_power(state: HemsState, direction: int) -> float | None:
-    if len(state.fleet) != 3 or any(b.ac is None for b in state.fleet):
+    if not state.fleet or any(b.ac is None for b in state.fleet):
         return None
     return sum(max(0.0, direction * b.ac.value) for b in state.fleet)
 
 
 def _fleet_soc(state: HemsState) -> float | None:
-    if len(state.fleet) != 3 or any(b.soc is None or not 0 <= b.soc <= 100 for b in state.fleet):
+    if not state.fleet or any(b.soc is None or not 0 <= b.soc <= 100 for b in state.fleet):
         return None
-    return sum(b.soc for b in state.fleet) / len(state.fleet)  # Three equal 5.12 kWh ratings.
+    return sum(b.soc for b in state.fleet) / len(state.fleet)
 
 
 # These expose troubleshooting details and intermediate calculations rather
@@ -271,7 +271,7 @@ class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
         if self.entity_description.key == "battery_strategy":
             return battery_strategy(self.coordinator.fleet.status())
         if self.entity_description.key == "battery_management":
-            return battery_control_status(self.coordinator.fleet.status())
+            return self.coordinator.battery_control_status
         return self.entity_description.value(self.coordinator.data)
 
     @property
@@ -292,7 +292,7 @@ class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
         fleet = self.coordinator.fleet
         names = fleet.names
         return {
-            "decision_reason": battery_control_status(fleet.status()),
+            "decision_reason": self.coordinator.battery_control_status,
             "top_up_status": self.coordinator.top_up_status,
             "peak_protection_reserve_pct": plan.reserve if plan else None,
             "blockers": plan.blocked if plan else (),

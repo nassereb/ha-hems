@@ -14,7 +14,7 @@ from hems.const import DEFAULT_TOP_UP_POWER_W, TOP_UP_POWER, TOP_UP_TARGET
 from hems.models.readings import MeterSnapshot, Reading
 from hems.settings import number_value, update_number
 from hems.planning.capacity import CapacityAssessment, CapacityEngine, Risk
-from hems.models.battery import Battery, DischargeCommand, NativeRange, Setting, Strategy, WorkMode
+from hems.models.battery import Battery, DischargeCommand, DischargeLimits, NativeRange, Setting, Strategy, WorkMode
 from hems.models.charging import ChargeActivity, ChargeRequest
 from hems.planning.charging import ChargeInputs, ChargingPolicy
 from hems.planning.capacity import quarter_at
@@ -84,6 +84,46 @@ class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
 
     def battery_frame(self, scenario):
         return scenario.battery_frame(self.top_up, self.policy)
+
+    def test_top_up_uses_all_configured_batteries_at_any_fleet_size(self):
+        def capture(coro, name):
+            coro.close()
+            return object()
+
+        self.hass.async_create_background_task = capture
+        end = NOW + timedelta(seconds=10)
+        request = ChargeRequest(50, 500, end, end)
+        for size in (1, 2, 5):
+            with self.subTest(size=size):
+                keys = [str(i) for i in range(size)]
+                bindings = dict.fromkeys(keys, CONTROLS)
+                self.telemetry.names = {key: f'Battery {key}' for key in keys}
+                self.telemetry.top_up_controls = lambda: bindings
+                controller = TopUpController(self.hass, self.telemetry, self.adapter, Mock(), target_soc=50)
+                controller._value = Mock(return_value='off')
+                controller.enable()
+
+                batteries = tuple(replace(UNIT, key=key, soc=50) for key in keys)
+                controller.observe(TopUpFrame(NOW, batteries[:-1], False, request))
+                self.assertEqual(controller.status, 'Waiting for batteries to be idle')
+                self.assertIsNone(controller._task)
+
+                controller.observe(TopUpFrame(NOW, batteries, False, request))
+                self.assertEqual(controller.status, 'All batteries at or above 50%')
+
+                batteries = (*batteries[:-1], replace(batteries[-1], soc=20))
+                controller.observe(TopUpFrame(NOW, batteries, False, request))
+                self.assertEqual(controller.status, 'Starting top-up')
+                self.assertEqual(controller.owned_battery_key, keys[-1])
+
+    def test_top_up_enable_requires_controls_for_the_configured_battery_ids(self):
+        self.telemetry.names = {'0': 'Battery 0', '1': 'Battery 1'}
+        for bindings in ({'0': CONTROLS}, {'0': CONTROLS, 'other': CONTROLS}):
+            with self.subTest(bindings=bindings.keys()):
+                self.telemetry.top_up_controls = lambda: bindings
+                with self.assertRaisesRegex(HomeAssistantError, 'each configured battery'):
+                    self.top_up.enable()
+                self.assertFalse(self.top_up.enabled)
 
     def test_request_expires_at_the_local_off_peak_stop_buffer(self):
         now = NOW.replace(hour=5, minute=59, second=15)
@@ -1238,7 +1278,7 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.hass, self.top_up._adapter, fleet._authorize_discharge, fleet._discharge_finished,
         )
         fleet._native = self.native
-        fleet._recheck_discharge = lambda now, power: live_frame(now).request(power, {})
+        fleet._recheck_discharge = lambda now, power: (live_frame(now).request(power, {}), DischargeLimits())
         fleet._read_fleet = lambda now: fleet._fleet_snapshot(now, tuple(self.units.values()))
         for key in self.units:
             if offline and key == blocked:

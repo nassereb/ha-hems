@@ -31,4 +31,4 @@ class StopHems(CoordinatorEntity[HemsCoordinator], ButtonEntity):
         )
 
     async def async_press(self) -> None:
-        self.coordinator.fleet.stop_automatic()
+        self.coordinator.stop_hems()
