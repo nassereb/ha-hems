@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, tzinfo
 
 from ..const import BATTERY_MAX_AGE, METER_MAX_AGE
-from ..models.charging import ChargeActivity, ChargePermission
+from ..models.charging import ChargeActivity, ChargeRequest
 from ..models.readings import Reading
 from ..settings import off_peak
 from .capacity import CapacityAssessment, Risk, quarter_at
@@ -12,6 +12,8 @@ from .capacity import CapacityAssessment, Risk, quarter_at
 _MARGIN_W = 100
 _STOP_BUFFER = timedelta(seconds=30)
 _ROLLOVER_GRACE = timedelta(seconds=5)
+# Readings are still fresh at the exact maximum age.
+_REPORT_LIFETIME = METER_MAX_AGE + timedelta(microseconds=1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,7 +57,17 @@ class ChargingPolicy:
     def _in_window(self, now: datetime) -> bool:
         return off_peak(now, self._local_tz) and off_peak(now + _STOP_BUFFER, self._local_tz)
 
-    def observe(self, frame: ChargeInputs) -> ChargePermission:
+    def _off_peak_deadline(self, now: datetime, deadline: datetime) -> datetime | None:
+        if not self._in_window(now):
+            return None
+        if self._in_window(deadline):
+            return deadline
+        # A report lasts seconds, so the only closing boundary it can cross
+        # is the next weekday 07:00 local cutoff, less the stop buffer.
+        close = deadline.astimezone(self._local_tz).replace(hour=7, minute=0, second=0, microsecond=0)
+        return min(deadline, close.astimezone(now.tzinfo) - _STOP_BUFFER)
+
+    def observe(self, frame: ChargeInputs, *, target_soc: int) -> ChargeRequest | None:
         if self._current is not None and quarter_at(self._current.now) != quarter_at(frame.now):
             self._rollover_from = self._current if frame.activity.confirmed else None
         if frame.capacity.quarter == quarter_at(frame.now) and (
@@ -63,7 +75,6 @@ class ChargingPolicy:
         ):
             self._rollover_from = None
         self._current = frame
-        previous = self._rollover_from
         in_window = self._in_window(frame.now)
         may_start = in_window and frame.has_headroom(frame.now)
         if may_start:
@@ -73,52 +84,50 @@ class ChargingPolicy:
         else:
             self.waiting_reason = "Waiting for off-peak hours"
 
-        def can_continue(now: datetime, charging_w: float, confirmed: bool) -> bool:
-            return self._in_window(now) and (
-                frame.has_headroom(now, charging_w)
-                or confirmed and _rollover_headroom(frame, previous, now)
-            )
+        power = frame.activity.power
+        charging_w = max(0, -power.value) if power is not None else 0
+        run_before = None
+        if in_window and frame.has_headroom(frame.now, charging_w):
+            run_before = self._off_peak_deadline(frame.now, min(
+                frame.capacity.quarter.end,
+                frame.now + _REPORT_LIFETIME,
+                frame.grid.reported_at + _REPORT_LIFETIME,
+                frame.capacity.evidence.as_of + _REPORT_LIFETIME,
+            ))
+        window = self._confirmed_window(frame)
+        if run_before is None and window is None:
+            return None
+        return ChargeRequest(
+            target_soc, frame.activity.watts, run_before if may_start else None, run_before, window,
+        )
 
-        def next_check(now: datetime) -> datetime:
-            quarter = quarter_at(now)
-            deadline = quarter.start + _ROLLOVER_GRACE
-            if now >= deadline:
-                deadline = quarter.end
-            deadline = min(deadline, frame.now + METER_MAX_AGE)
-            if frame.grid is not None:
-                deadline = min(deadline, frame.grid.reported_at + METER_MAX_AGE)
-            evidence = frame.capacity.evidence
-            if evidence is None and previous is not None:
-                evidence = previous.capacity.evidence
-            return min(deadline, evidence.as_of + METER_MAX_AGE) if evidence is not None else deadline
-
-        return ChargePermission(may_start, can_continue, next_check)
-
-
-def _rollover_headroom(
-    frame: ChargeInputs, previous: ChargeInputs | None, now: datetime,
-) -> bool:
-    """Bridge the first missing energy report for an already confirmed charge."""
-    quarter = quarter_at(now)
-    if not quarter.start <= now < quarter.start + _ROLLOVER_GRACE or not frame.has_fresh_grid(now):
-        return False
-    if quarter_at(frame.now).end == quarter.start:
-        previous = frame
-    elif not (
-        frame.capacity.quarter == quarter
-        and frame.capacity.risk is Risk.WAITING
-        and frame.capacity.evidence is None
-    ):
-        return False
-    power = previous.activity.power if previous is not None else None
-    return (
-        previous is not None
-        and previous.capacity.quarter.end == quarter.start
-        and timedelta(0) <= now - previous.now <= METER_MAX_AGE
-        and previous.capacity.evidence is not None
-        and timedelta(0) <= now - previous.capacity.evidence.as_of <= METER_MAX_AGE
-        and previous.capacity.target_w == frame.capacity.target_w
-        and power is not None and power.is_fresh(previous.now, BATTERY_MAX_AGE)
-        and previous.has_headroom(previous.now, max(0, -power.value))
-        and max(0, frame.grid.value) + _MARGIN_W < frame.capacity.target_w
-    )
+    def _confirmed_window(self, frame: ChargeInputs) -> tuple[datetime, datetime] | None:
+        """Bound continuation across a missing report for an already confirmed charge."""
+        quarter = quarter_at(frame.now)
+        boundary, previous = quarter.end, frame
+        if frame.capacity.quarter == quarter and (
+            frame.capacity.risk is Risk.WAITING and frame.capacity.evidence is None
+        ):
+            boundary, previous = quarter.start, self._rollover_from
+        if previous is None or not frame.has_fresh_grid(max(frame.now, boundary)):
+            return None
+        power, evidence = previous.activity.power, previous.capacity.evidence
+        if (
+            previous.capacity.quarter.end != boundary
+            or previous.capacity.target_w != frame.capacity.target_w
+            or evidence is None
+            or power is None or not power.is_fresh(previous.now, BATTERY_MAX_AGE)
+            or not previous.has_headroom(previous.now, max(0, -power.value))
+            or max(0, frame.grid.value) + _MARGIN_W >= frame.capacity.target_w
+        ):
+            return None
+        expires = self._off_peak_deadline(boundary, min(
+            boundary + _ROLLOVER_GRACE,
+            previous.now + _REPORT_LIFETIME,
+            evidence.as_of + _REPORT_LIFETIME,
+            frame.now + _REPORT_LIFETIME,
+            frame.grid.reported_at + _REPORT_LIFETIME,
+        ))
+        if expires is None or expires <= max(frame.now, boundary):
+            return None
+        return boundary, expires

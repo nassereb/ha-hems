@@ -1,7 +1,7 @@
 """Verify that the primary strategy entity exposes real control decisions."""
 
 import support  # noqa: F401
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import ModuleType, SimpleNamespace
 import sys
 import unittest
@@ -9,8 +9,7 @@ from unittest.mock import patch
 
 from ha_boundaries import home_assistant_boundaries
 from test_pipelines import UNIT
-from hems.models.battery import DischargeCommand
-from hems.models.state import LiveControlResult
+from hems.models.battery import BatteryPlan, DischargeCommand, FleetStatus, LiveControlResult, Strategy
 
 
 def load_sensor():
@@ -65,9 +64,12 @@ class SensorTests(unittest.TestCase):
     def test_battery_management_keeps_requested_and_confirmed_limits_separate(self):
         sensor = load_sensor()
         description = next(d for d in sensor.SENSORS if d.key == 'battery_management')
-        manager = SimpleNamespace(discharge_request=DischargeCommand('battery', 0),
-                                  last_confirmed_w={'battery': 250}, unit_status=lambda key: 'Managed by HEMS',
-                                  names={'battery': 'Battery'})
+        manager = SimpleNamespace(
+            discharge_request=DischargeCommand('battery', 0),
+            last_confirmed_w={'battery': 250},
+            status=lambda: SimpleNamespace(armed={'battery'}, batteries=(UNIT,)),
+            names={'battery': 'Battery'},
+        )
         coordinator = SimpleNamespace(
             fleet=manager, data=SimpleNamespace(fleet=(UNIT,)), capacity_status='Available',
         )
@@ -82,20 +84,26 @@ class SensorTests(unittest.TestCase):
         description = next(d for d in sensor.SENSORS if d.key == 'battery_strategy')
         self.assertTrue(description.entity_registry_enabled_default)
         self.assertIsNone(description.entity_category)
-        manager = SimpleNamespace(
-            battery_strategy_state='inactive', battery_control_status='Off', names={},
+        state = FleetStatus(
+            automatic_enabled=False, configured=True, waiting_for_readbacks=False, write_pending=False,
+            armed=frozenset(), owned_support=frozenset(), top_up_enabled=False, top_up_engaged=False,
+            top_up_status='Off', plan=None, batteries=(),
         )
+        manager = SimpleNamespace(status=lambda: state, names={})
         coordinator = SimpleNamespace(
             fleet=manager, top_up_status='Waiting for grid headroom',
             data=SimpleNamespace(live=LiveControlResult(), fleet=(), native_setting_changes=()),
         )
         entity = sensor.HemsSensor(SimpleNamespace(entry_id='office', runtime_data=coordinator), description)
         self.assertEqual(entity._attr_unique_id, 'office_live_battery_strategy')
-        for decision in ('preserve', 'solar', 'self_consumption', 'capacity', 'inactive', 'top_up'):
-            manager.battery_strategy_state = decision
-            self.assertEqual(entity.native_value, decision)
-            self.assertIn(decision, description.options)
+        self.assertEqual(entity.native_value, 'inactive')
+        for strategy in (Strategy.PRESERVE, Strategy.SOLAR, Strategy.SELF_CONSUMPTION, Strategy.CAPACITY):
+            state = replace(state, armed=frozenset({'battery'}), plan=BatteryPlan(strategy))
+            self.assertEqual(entity.native_value, strategy.value)
+            self.assertIn(strategy.value, description.options)
+        state = replace(state, top_up_enabled=True, top_up_engaged=True, top_up_status='Charging')
+        self.assertEqual(entity.native_value, 'top_up')
         attributes = entity.extra_state_attributes
         self.assertEqual(attributes['planned_targets'], [])
-        self.assertEqual(attributes['decision_reason'], 'Off')
+        self.assertEqual(attributes['decision_reason'], 'Charging')
         self.assertEqual(attributes['top_up_status'], 'Waiting for grid headroom')

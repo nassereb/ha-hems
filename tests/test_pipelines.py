@@ -15,11 +15,11 @@ from hems.models.battery import (
 )
 from hems.models.readings import MeterSnapshot, Reading
 from hems.planning.household import discharge_goal
-from hems.planning.live_battery import allocate_discharge
+from hems.control.discharge_allocation import allocate_discharge
 from hems.settings import BatteryPolicy, DischargeLimits
 from hems.planning.capacity import Risk
 from hems.models.battery import DischargeCommand
-from hems.models.state import LiveControlResult
+from hems.models.battery import LiveControlResult
 from hems.planning.capacity import CapacityAssessment, EnergyEvidence, EnergySource, quarter_at
 
 with home_assistant_boundaries():
@@ -102,22 +102,32 @@ class DischargeHarness:
         return DischargeScenario(now=now, batteries=fleet, grid=grid, counter=counter, capacity=capacity)
 
     def setup(self, scenario, executor, top_up):
-        self.fleet._native = executor
-        self.fleet._top_up = top_up
-        self.fleet._entry.options = self.options()
-        return self.fleet._fleet_snapshot(scenario.now, scenario.batteries)
+        if isinstance(executor, FleetBMS):
+            fleet = executor
+        else:
+            fleet = self.fleet
+            fleet._native = executor
+            fleet._armed = executor.armed
+            fleet._owned_support = executor.owned_capacity
+            fleet._last_confirmed_w = {
+                unit.key: unit.max_discharge_w for unit in scenario.batteries
+                if unit.key in executor.owned_capacity
+            }
+        fleet._top_up = top_up
+        fleet._entry.options = self.options()
+        return fleet, fleet._fleet_snapshot(scenario.now, scenario.batteries)
 
     def observe(self, frame, executor, top_up):
         if frame is None:
             frame = DischargeScenario(now=NOW, batteries=())
-        snapshot = self.setup(frame, executor, top_up)
-        goal = frame.request(self.fleet._power(snapshot), self.options(), self.local_tz) if executor.active else None
-        return self.fleet._observe_discharge(snapshot, goal)
+        fleet, snapshot = self.setup(frame, executor, top_up)
+        goal = frame.request(fleet.discharge_power(snapshot), self.options(), self.local_tz) if fleet.discharge_active else None
+        return fleet.apply_discharge(snapshot, goal)
 
     def candidate(self, frame, executor, top_up):
-        snapshot = self.setup(frame, executor, top_up)
-        self.fleet._recheck_discharge = lambda now, power: frame.request(power, self.options(), self.local_tz)
-        return self.fleet._candidate(snapshot)
+        fleet, snapshot = self.setup(frame, executor, top_up)
+        fleet._recheck_discharge = lambda now, power: frame.request(power, self.options(), self.local_tz)
+        return fleet._candidate(snapshot)
 
 
 class ExistingPolicyTests(unittest.TestCase):
@@ -158,15 +168,13 @@ def executor(armed=None):
             self.armed = set(ARMED if armed is None else armed)
             self.owned_capacity = set()
             self.scheduled = []
+            self.busy = False
 
         @property
         def active(self):
             return bool(self.armed)
 
-        def prepare(self, frame):
-            return self.active
-
-        def schedule(self, frame, candidate):
+        def schedule(self, now, candidate, before):
             self.scheduled.append(candidate)
 
     return Executor()
@@ -349,8 +357,8 @@ class LivePipelineTests(unittest.TestCase):
             )
             result = self.pipeline.observe(frame, self.executor, TOP_UP)
             self.assertEqual(result.plan.strategy, Strategy.SELF_CONSUMPTION)
-        snapshot = self.pipeline.setup(frame, self.executor, TOP_UP)
-        self.assertEqual(frame.request(self.pipeline.fleet._power(snapshot), self.options).watts, 2978)
+        fleet, snapshot = self.pipeline.setup(frame, self.executor, TOP_UP)
+        self.assertEqual(frame.request(fleet.discharge_power(snapshot), self.options).watts, 2978)
         self.assertEqual(result.plan.strategy, Strategy.SELF_CONSUMPTION)
         self.assertEqual(self.pipeline.candidate(frame, self.executor, TOP_UP),
             DischargeCommand("battery", 800))
@@ -475,7 +483,7 @@ class LivePipelineTests(unittest.TestCase):
         self.assertIsNone(self.pipeline.candidate(frame, self.executor, TOP_UP))
 
     def test_result_uses_authority_after_executor_disarms(self):
-        self.executor.schedule = Mock(side_effect=lambda frame, candidate: self.executor.armed.clear())
+        self.executor.schedule = Mock(side_effect=lambda *args: self.executor.armed.clear())
         result = self.pipeline.observe(self.frame(), self.executor, TOP_UP)
         self.assertEqual(result, LiveControlResult())
 

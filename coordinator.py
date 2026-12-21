@@ -6,6 +6,7 @@ Coordinates each household evaluation and publishes HemsState to entities.
 import logging
 from asyncio import Handle
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
@@ -21,14 +22,16 @@ from .const import (
     DEFAULT_CAPACITY_TARGET_W,
     DOMAIN,
     RECONCILE_INTERVAL,
+    TOP_UP_TARGET,
 )
 from .control.fleet import FleetBMS
-from .models.battery import DischargeGoal, FleetPower
-from .models.state import HemsState
+from .models.appliances import Appliance
+from .models.battery import Battery, DischargeGoal, FleetPower, LiveControlResult, NativeSettingChange
+from .models.readings import MeterSnapshot, Reading
 from .planning.charging import ChargeInputs, ChargingPolicy
-from .planning.capacity import CapacityEngine, Risk
-from .planning.household import discharge_goal
-from .settings import BatteryPolicy, update_number
+from .planning.capacity import CapacityAssessment, CapacityEngine, Risk
+from .planning.household import discharge_goal, net_demand
+from .settings import BatteryPolicy, number_value, update_number
 from .telemetry.loads import HouseholdTelemetry
 from .telemetry.meter import MeterTelemetry
 
@@ -36,6 +39,30 @@ if TYPE_CHECKING:
     from . import HemsConfigEntry
 
 _LOGGER = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class HemsState:
+    """One published evaluation shared by sensors and diagnostics.
+
+    Includes source readings, the quarter forecast, control results and recent
+    setting changes, with timestamps for the evaluation and last usable meter data.
+    """
+
+    meter: MeterSnapshot
+    capacity: CapacityAssessment
+    live: LiveControlResult
+    appliances: tuple[Appliance, ...]
+    fleet: tuple[Battery, ...]
+    measured_pv: Reading[float] | None
+    evaluated_at: datetime
+    last_success: datetime | None
+    net_demand_w: float | None = None
+    native_setting_changes: tuple[NativeSettingChange, ...] = ()
+
+    @property
+    def meter_ready(self) -> bool:
+        return self.meter.power is not None and self.meter.imported_energy is not None
 
 
 class HemsCoordinator(DataUpdateCoordinator[HemsState]):
@@ -183,19 +210,26 @@ class HemsCoordinator(DataUpdateCoordinator[HemsState]):
             )
         loads = self._household.read(now)
         pv = self._household.solar(now)
-        fleet = self.fleet.observe(
-            now,
-            discharge=lambda power: discharge_goal(
-                now, meter, assessment, power, self.config_entry.options, self._local_tz,
-            ),
-            charge=lambda activity: self._charging.observe(
-                ChargeInputs(now, meter.power, assessment, activity),
-            ),
+        frame = self.fleet.observe_batteries(now)
+        goal = None
+        if self.fleet.discharge_active:
+            goal = discharge_goal(
+                now, meter, assessment, self.fleet.discharge_power(frame),
+                self.config_entry.options, self._local_tz,
+            )
+        live = self.fleet.apply_discharge(frame, goal)
+        # A queued discharge can make the fleet temporarily unavailable to charge.
+        charge = self._charging.observe(
+            ChargeInputs(now, meter.power, assessment, self.fleet.charge_activity(frame)),
+            target_soc=number_value(self.config_entry.options, TOP_UP_TARGET),
         )
+        self.fleet.apply_charge(frame, charge)
+        fleet = self.fleet.record(frame, live)
         data = HemsState(
             meter=meter, capacity=assessment, live=fleet.live,
             appliances=loads, fleet=fleet.batteries, measured_pv=pv, evaluated_at=now,
             last_success=self._last_success,
+            net_demand_w=net_demand(now, meter.power, tuple(unit.ac for unit in fleet.batteries)),
             native_setting_changes=fleet.native_setting_changes,
         )
         if self.data != data:

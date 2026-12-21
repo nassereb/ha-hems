@@ -17,6 +17,7 @@ FLEET_LIMIT_W = 2400
 EMERGENCY_SOC = 10
 IDLE_W = 30
 DISCHARGE_STOP_TOLERANCE_W = 5
+TOP_UP_PENDING = "off_peak_top_up_pending"
 
 
 class WorkMode(StrEnum):
@@ -178,6 +179,18 @@ class Setting(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class NativeSettingChange:
+    """Observed change to a battery setting and its attributed source."""
+
+    battery: str
+    setting: str
+    previous: str | float
+    current: str | float
+    observed_at: datetime
+    source: str
+
+
+@dataclass(frozen=True, slots=True)
 class DischargeCommand:
     """One requested native discharge cap, subject to executor checks."""
 
@@ -198,3 +211,29 @@ class BatteryPlan:
     reserve: int | None = None
     targets: tuple[Target, ...] = ()  # What policy models; never an executable command.
     blocked: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class LiveControlResult:
+    """Fleet discharge plan and current authority to apply it."""
+
+    armed: bool = False
+    plan: BatteryPlan | None = None
+    authorized_discharge_w: int = 0
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FleetStatus:
+    """Fleet facts needed to explain battery control in Home Assistant."""
+
+    automatic_enabled: bool
+    configured: bool
+    waiting_for_readbacks: bool
+    write_pending: bool
+    armed: frozenset[str]
+    owned_support: frozenset[str]
+    top_up_enabled: bool
+    top_up_engaged: bool
+    top_up_status: str
+    plan: BatteryPlan | None
+    batteries: tuple[Battery, ...]

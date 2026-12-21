@@ -1,13 +1,13 @@
 """Supervise charging through Marstek's native SOC target.
 
-Charges one battery per balancing step with household approval, then verifies
+Charges one battery per balancing step within the requested deadline, then verifies
 the return to Self Consumption. Failed releases retain ownership and retry.
 """
 
 import asyncio
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
 from homeassistant.core import Context, HomeAssistant
@@ -15,7 +15,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
 from ..models.battery import IDLE_W, Battery, WorkMode
-from ..models.charging import ChargeActivity, ChargePermission
+from ..models.charging import ChargeActivity, ChargeRequest
 from ..const import (
     DEFAULT_TOP_UP_POWER_W, DEFAULT_TOP_UP_TARGET_SOC, MAX_TOP_UP_POWER_W,
     TOP_UP_POWER, TOP_UP_TARGET,
@@ -23,7 +23,7 @@ from ..const import (
 from ..settings import NUMBERS
 from ..telemetry.entities import fresh_state
 from ..telemetry.marstek import TOP_UP_MAX_AGE, MarstekTelemetry, TopUpControls, top_up_soc_range
-from .executor import MarstekServiceAdapter
+from .marstek_adapter import MarstekServiceAdapter
 
 STEP_SOC = 5
 AWAITING_CHARGE_REQUEST = "Waiting for a charge request"
@@ -39,12 +39,12 @@ _LOGGER = logging.getLogger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class TopUpFrame:
-    """Battery reports and external authorization for one charging check."""
+    """Battery reports and the current charge request, if any."""
 
     now: datetime
     batteries: tuple[Battery, ...]
     native_busy: bool
-    permission: ChargePermission
+    request: ChargeRequest | None
 
     def battery(self, key: str) -> Battery | None:
         return next((unit for unit in self.batteries if unit.key == key), None)
@@ -67,7 +67,7 @@ class _PauseTopUp(Exception):
 class TopUpController:
     """Own a charging step from native target setup through verified release.
 
-    Watches power, SOC and charging permission. Recovery reserves the battery
+    Watches power, SOC and the request deadline. Recovery reserves the battery
     until handoff is confirmed.
     """
 
@@ -121,6 +121,9 @@ class TopUpController:
         """Keep step power stable; a lower target can stop charging immediately."""
         power = NUMBERS[TOP_UP_POWER].validate(charge_w)
         target = self._target_soc if target_soc is None else NUMBERS[TOP_UP_TARGET].validate(target_soc)
+        if target < self._target_soc and self._frame is not None and self._frame.request is not None:
+            request = replace(self._frame.request, target_soc=min(target, self._frame.request.target_soc))
+            self._frame = replace(self._frame, request=request)
         self._configured_charge_w = power
         self._target_soc = target
         self._reports.set()  # Wake the charging loop even if no sensor has changed.
@@ -231,14 +234,16 @@ class TopUpController:
         if any(b.soc_target is None for b in self._bindings.values()):
             self.status = "Waiting for Marstek Charge to SOC; enable it on each battery"
             return
-        choice = next_battery(frame.batteries, self.target_soc)
+        request = frame.request
+        target_soc = request.target_soc if request is not None else self.target_soc
+        choice = next_battery(frame.batteries, target_soc)
         if (
             choice is None
             and len(frame.batteries) == 3
             and all(b.soc is not None for b in frame.batteries)
         ):
-            self.status = f"All batteries at or above {self.target_soc}%"
-        elif not frame.permission.may_start:
+            self.status = f"All batteries at or above {target_soc}%"
+        elif request is None or request.deadline(frame.now, starting=True) is None:
             self.status = AWAITING_CHARGE_REQUEST
         elif (
             choice is None
@@ -257,7 +262,7 @@ class TopUpController:
             if goal is None or goal <= frame.battery(key).soc:
                 self.status = "Top-up target is outside the battery's Charge to SOC range"
                 return
-            self._session_charge_w = self._configured_charge_w
+            self._session_charge_w = request.power_w
             self._owned = key
             self.status = "Starting top-up"
             self._task = self._hass.async_create_background_task(
@@ -287,29 +292,37 @@ class TopUpController:
         frame = self._frame
         now = dt_util.utcnow()
         if (
-            frame is None
+            frame is None or frame.request is None
             or not self.enabled
             or self._closed
+            or frame.request.power_w != self.charge_w
             or not self._fleet_idle(frame, key)
         ):
             return False
         unit = frame.battery(key) if key else None
-        if not at_target and unit is not None and unit.soc is not None and unit.soc >= self.target_soc:
+        target = frame.request.target_soc
+        if not at_target and unit is not None and unit.soc is not None and unit.soc >= target:
             return False
-        if self.native_target_soc is not None and self.native_target_soc > self.target_soc:
+        if self.native_target_soc is not None and self.native_target_soc > target:
             return False  # Replace a higher native target before allowing further charging.
-        charging = max(0, -unit.ac.value) if unit is not None and unit.ac is not None else 0
         confirmed = (
             key is not None and key == self._owned and self._charging_confirmed
             and self.native_target_soc is not None
             and self._power_confirmed(key, now - TOP_UP_MAX_AGE, charging=True)
         )
-        return frame.permission.can_continue(now, charging, confirmed)
+        return frame.request.deadline(now, starting=key is None, confirmed=confirmed) is not None
+
+    def _active_target(self) -> int:
+        request = self._frame.request if self._frame is not None else None
+        return request.target_soc if request is not None else self.target_soc
 
     async def _wait_for_report(self) -> None:
-        """Recheck when household approval calls for a new decision."""
+        """Wake at the command deadline even if telemetry stops arriving."""
         now = dt_util.utcnow()
-        deadline = self._frame.permission.next_check(now)
+        request = self._frame.request
+        deadline = request.deadline(now, starting=False, confirmed=True) if request is not None else None
+        if deadline is None:
+            return
         try:
             await asyncio.wait_for(self._reports.wait(), max(0.001, (deadline - now).total_seconds()))
         except TimeoutError:
@@ -561,13 +574,13 @@ class TopUpController:
             if (
                 not self._may_continue()
                 or unit is None or unit.soc is None
-                or unit.soc >= min(goal, self.target_soc)
+                or unit.soc >= min(goal, self._active_target())
             ):
                 return
             if self._value(controls.mode, dt_util.utcnow()) not in {"standby", "charge"}:
                 raise HomeAssistantError("Unsupported force mode before charging")
             native = top_up_soc_range(self._hass, controls, dt_util.utcnow())
-            goal = native.below(min(goal, self.target_soc)) if native is not None else None
+            goal = native.below(min(goal, self._active_target())) if native is not None else None
             if goal is None or goal <= unit.soc:
                 raise HomeAssistantError("A supported native Charge to SOC target is required")
             limit = await self._prepare_charge_limit(key, controls)
@@ -640,7 +653,7 @@ class TopUpController:
                     not self._may_continue(key)
                     or not self._power_confirmed(key, after, charging=True)
                     or unit is None
-                    or unit.soc >= min(goal, self.target_soc)
+                    or unit.soc >= min(goal, self._active_target())
                 ):
                     break
                 self._reports.clear()

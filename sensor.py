@@ -1,6 +1,6 @@
 """Expose HEMS measurements, forecasts and control explanations as HA sensors.
 
-Reads the coordinator's evaluated state and manager status, with attributes for
+Reads the coordinator's evaluated state and fleet status, with attributes for
 per-battery targets and readbacks. Sensor access does not dispatch device commands.
 """
 
@@ -25,9 +25,8 @@ from . import HemsConfigEntry
 from .models.battery import Strategy, WorkMode
 from .planning.capacity import CapacityAssessment, EnergySource, Risk
 from .const import DOMAIN
-from .coordinator import HemsCoordinator
-from .models.state import HemsState
-from .diagnostics import readback, summary
+from .coordinator import HemsCoordinator, HemsState
+from .diagnostics import battery_control_status, battery_strategy, readback, summary, unit_status
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -270,9 +269,9 @@ class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
     @property
     def native_value(self) -> float | str | datetime | None:
         if self.entity_description.key == "battery_strategy":
-            return self.coordinator.fleet.battery_strategy_state
+            return battery_strategy(self.coordinator.fleet.status())
         if self.entity_description.key == "battery_management":
-            return self.coordinator.fleet.battery_control_status
+            return battery_control_status(self.coordinator.fleet.status())
         return self.entity_description.value(self.coordinator.data)
 
     @property
@@ -293,7 +292,7 @@ class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
         fleet = self.coordinator.fleet
         names = fleet.names
         return {
-            "decision_reason": fleet.battery_control_status,
+            "decision_reason": battery_control_status(fleet.status()),
             "top_up_status": self.coordinator.top_up_status,
             "peak_protection_reserve_pct": plan.reserve if plan else None,
             "blockers": plan.blocked if plan else (),
@@ -327,6 +326,7 @@ class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
         fleet = c.fleet
         names = fleet.names
         request = fleet.discharge_request
+        status = fleet.status()
         result = []
         for b in c.data.fleet:
             pending = request is not None and request.battery == b.key
@@ -343,7 +343,7 @@ class HemsSensor(CoordinatorEntity[HemsCoordinator], SensorEntity):
                     "reported_limit_w": None if pending else b.max_discharge_w,
                     "requested_limit_w": request.watts if pending else None,
                     "last_confirmed_limit_w": fleet.last_confirmed_w.get(b.key),
-                    "management": fleet.unit_status(b.key),
+                    "management": unit_status(status, b.key),
                 }
             )
         return {

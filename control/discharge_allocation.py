@@ -1,4 +1,4 @@
-"""Evaluate native discharge targets and the next allowed cap change."""
+"""Allocate a fleet watt target and select the next safe cap change."""
 
 from collections.abc import Set
 from dataclasses import replace
@@ -8,6 +8,7 @@ from ..const import BATTERY_MAX_AGE
 from ..models.battery import (
     DISCHARGE_STOP_TOLERANCE_W,
     IDLE_W,
+    TOP_UP_PENDING,
     UNIT_LIMIT_W,
     Battery,
     BatteryPlan,
@@ -19,9 +20,6 @@ from ..models.battery import (
     available_discharge_power,
 )
 from ..settings import DischargeLimits
-
-TOP_UP_PENDING = "off_peak_top_up_pending"
-
 
 def _discharge_reserve(battery: Battery, limits: DischargeLimits, reserve: int) -> int:
     cutoff = battery.discharge_cutoff

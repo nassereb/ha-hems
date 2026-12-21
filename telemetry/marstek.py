@@ -15,7 +15,7 @@ from homeassistant.core import HomeAssistant, State
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
-from ..models.battery import Battery, Capabilities, NativeRange, Setting, WorkMode
+from ..models.battery import Battery, Capabilities, NativeRange, NativeSettingChange, Setting, WorkMode
 from ..const import BATTERY_MAX_AGE, POWER_UNITS
 from ..models.readings import Reading
 from .entities import fresh_state, read_number
@@ -42,21 +42,6 @@ _ROLES = {
 }
 _REQUIRED = {"battery_soc", "ac_power", "user_work_mode", "max_charge_power", "max_discharge_power"}
 _SETTINGS = frozenset(Setting)
-
-
-@dataclass(frozen=True, slots=True)
-class NativeSettingChange:
-    """An observed native-setting transition with its time and attributed source.
-
-    A HA state change is useful for detecting edits but does not confirm execution.
-    """
-
-    battery: str
-    setting: str
-    previous: str | float
-    current: str | float
-    observed_at: datetime
-    source: str
 
 
 @dataclass(frozen=True, slots=True)

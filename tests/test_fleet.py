@@ -13,8 +13,9 @@ from test_pipelines import NOW, UNIT, DischargeHarness, DischargeScenario
 from hems.models.battery import (
     BatteryPlan, DischargeCommand, DischargeGoal, FleetSnapshot, Setting, Strategy, Target, WorkMode,
 )
+from hems.diagnostics import battery_control_status, battery_strategy, unit_status
 from hems.models.readings import Reading
-from hems.models.state import LiveControlResult
+from hems.models.battery import LiveControlResult
 from hems.planning.capacity import Risk
 
 with home_assistant_boundaries():
@@ -33,7 +34,9 @@ class BatteryFleetTests(unittest.IsolatedAsyncioTestCase):
         self.fleet = (UNIT,)
         self.state = SimpleNamespace(batteries=self.fleet, live=LiveControlResult())
         self.frame = DischargeScenario(now=NOW, batteries=self.fleet, grid=Reading(1000, NOW))
-        self.telemetry = SimpleNamespace(names={'battery': 'Battery'})
+        self.telemetry = SimpleNamespace(
+            names={'battery': 'Battery'}, batteries=lambda now: self.frame.batteries,
+        )
         self.top_up = SimpleNamespace(enabled=False, engaged=False, owned_battery_key=None, status='Off')
         self.top_up.enable = Mock(side_effect=lambda **kwargs: setattr(self.top_up, 'enabled', True))
         self.top_up.disable = Mock(side_effect=lambda: setattr(self.top_up, 'enabled', False))
@@ -72,9 +75,6 @@ class BatteryFleetTests(unittest.IsolatedAsyncioTestCase):
             patch("hems.control.fleet.MarstekTelemetry", return_value=self.telemetry),
             patch("hems.control.fleet.MarstekServiceAdapter", return_value=self.adapter),
             patch("hems.control.fleet.TopUpController", return_value=self.top_up),
-            patch.object(FleetBMS, "_read_fleet", side_effect=lambda now: FleetSnapshot(
-                now=now, batteries=self.frame.batteries,
-            )),
         ):
             controller = FleetBMS(
                 self.hass, self.entry,
@@ -99,11 +99,11 @@ class BatteryFleetTests(unittest.IsolatedAsyncioTestCase):
         self.restart()
         self.assertTrue(self.controller.automatic_enabled)
         self.assertTrue(self.controller.top_up_enabled)
-        self.assertFalse(self.native.active)
+        self.assertFalse(self.controller.discharge_active)
         self.adapter.write_discharge.assert_not_called()
         self.top_up.enable.assert_not_called()
         self.controller._resume_saved_controls()
-        self.assertTrue(self.native.active)
+        self.assertTrue(self.controller.discharge_active)
         self.assertTrue(self.top_up.enabled)
         self.controller._resume_saved_controls()
         self.top_up.enable.assert_called_once_with()
@@ -123,14 +123,14 @@ class BatteryFleetTests(unittest.IsolatedAsyncioTestCase):
         self.frame = replace(self.frame, batteries=(replace(UNIT, soc=None),))
         self.controller._resume_saved_controls()
         self.assertTrue(self.controller.automatic_enabled)
-        self.assertFalse(self.native.active)
+        self.assertFalse(self.controller.discharge_active)
         self.frame = replace(self.frame, batteries=(UNIT,))
         self.controller._resume_saved_controls()
-        self.assertTrue(self.native.active)
-        self.native.disarm('battery')
+        self.assertTrue(self.controller.discharge_active)
+        self.controller._armed.remove('battery')
         self.controller._resume_saved_controls()
         self.assertTrue(self.controller.automatic_enabled)
-        self.assertTrue(self.native.active)
+        self.assertTrue(self.controller.discharge_active)
         self.assertTrue(self.entry.options['automatic_management'])
 
     def test_stop_cancels_pending_resume(self):
@@ -157,26 +157,26 @@ class BatteryFleetTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.top_up.enabled)
 
     def test_construction_never_restores_authority(self):
-        self.assertFalse(self.native.active)
-        self.assertEqual(self.native.armed, set())
-        self.assertEqual(self.controller.battery_control_status,
+        self.assertFalse(self.controller.discharge_active)
+        self.assertEqual(self.controller._armed, set())
+        self.assertEqual(battery_control_status(self.controller.status()),
                          'Monitoring only \u00b7 automatic management is off')
         self.adapter.write_discharge.assert_not_called()
         self.refresh.assert_not_called()
 
     def test_automatic_management_controls_ready_batteries_without_approvals(self):
         self.controller.start_automatic()
-        self.assertEqual(self.native.armed, {'battery'})
-        self.assertTrue(self.native.active)
+        self.assertEqual(self.controller._armed, {'battery'})
+        self.assertTrue(self.controller.discharge_active)
         self.controller.start_automatic()
-        self.assertEqual(self.native.armed, {'battery'})
+        self.assertEqual(self.controller._armed, {'battery'})
         self.adapter.write_discharge.assert_not_called()
 
     def test_unavailable_readbacks_block_start(self):
         self.frame = replace(self.frame, batteries=(replace(UNIT, soc=None),))
         with self.assertRaisesRegex(HomeAssistantError, 'Fresh SOC'):
             self.controller.start_automatic()
-        self.assertFalse(self.native.active)
+        self.assertFalse(self.controller.discharge_active)
         self.adapter.write_discharge.assert_not_called()
 
     def test_automatic_start_never_takes_over_manual_or_trade_mode(self):
@@ -185,14 +185,14 @@ class BatteryFleetTests(unittest.IsolatedAsyncioTestCase):
                 self.frame = replace(self.frame, batteries=(replace(UNIT, mode=mode),))
                 with self.assertRaisesRegex(HomeAssistantError, 'Self Consumption'):
                     self.controller.start_automatic()
-                self.assertEqual(self.native.armed, set())
+                self.assertEqual(self.controller._armed, set())
         self.adapter.write_discharge.assert_not_called()
 
     def test_failure_on_one_unit_does_not_disarm_another_ready_unit(self):
         self.add_unit('other')
         self.frame = replace(self.frame, batteries=(UNIT, replace(UNIT, key='other', mode=WorkMode.MANUAL)))
         self.controller.start_automatic()
-        self.assertEqual(set(self.native.armed), {'battery'})
+        self.assertEqual(set(self.controller._armed), {'battery'})
 
     def test_allocates_a_watt_goal_with_only_battery_readbacks(self):
         self.add_unit('other')
@@ -203,51 +203,50 @@ class BatteryFleetTests(unittest.IsolatedAsyncioTestCase):
             strategy=Strategy.SELF_CONSUMPTION,
         )
         self.native.schedule = Mock()
-        result = self.controller._observe_discharge(snapshot, goal)
+        result = self.controller.apply_discharge(snapshot, goal)
         self.assertEqual([target.discharge_w for target in result.plan.targets], [800, 400])
-        self.native.schedule.assert_called_once_with(snapshot, DischargeCommand('battery', 800))
+        self.native.schedule.assert_called_once_with(NOW, DischargeCommand('battery', 800), 0)
 
     def test_external_setting_change_keeps_automatic_management_armed(self):
         self.controller.start_automatic()
         change = SimpleNamespace(battery='battery', setting=Setting.DISCHARGE_W, current=500)
         self.assertFalse(self.native.observed_change(change, Context(user_id='operator')))
-        self.assertTrue(self.native.active)
-        self.assertEqual(self.controller.unit_status('battery'), 'Managed by HEMS')
+        self.assertTrue(self.controller.discharge_active)
+        self.assertEqual(unit_status(self.controller.status(), 'battery'), 'Managed by HEMS')
 
     def test_edited_peak_cap_loses_ownership_before_the_next_command(self):
         self.controller.start_automatic()
         self.report(NOW, 300)
-        self.native.owned_capacity.add("battery")
-        self.native.last_confirmed_w["battery"] = 500
+        self.controller._owned_support.add("battery")
+        self.controller._last_confirmed_w["battery"] = 500
         self.frame = replace(self.frame, capacity_risk=Risk.WITHIN_TARGET, peak_correction_w=800)
         self.native.schedule = Mock()
-        result = self.live.observe(self.frame, self.native, self.top_up)
+        result = self.live.observe(self.frame, self.controller, self.top_up)
         self.assertEqual(result.plan.strategy, Strategy.CAPACITY)
-        self.assertEqual(self.controller.battery_strategy_state, 'waiting')
+        self.assertEqual(battery_strategy(self.controller.status()), 'waiting')
         self.state.live = result
-        self.assertEqual(self.controller.battery_strategy_state, 'capacity')
-        self.assertEqual(self.native.owned_capacity, set())
+        self.assertEqual(battery_strategy(self.controller.status()), 'capacity')
+        self.assertEqual(self.controller._owned_support, set())
         self.native.schedule.assert_called_once_with(
-            FleetSnapshot(now=self.frame.now, batteries=self.frame.batteries),
-            DischargeCommand("battery", 0, peak=True),
+            self.frame.now, DischargeCommand("battery", 0, peak=True), 300,
         )
 
     def test_missing_readings_show_waiting_and_resume_automatically(self):
         self.controller.start_automatic()
         self.state.batteries = (replace(UNIT, soc=None),)
-        self.assertEqual(self.controller.unit_status("battery"), "Managed by HEMS \u00b7 waiting for readings")
+        self.assertEqual(unit_status(self.controller.status(), "battery"), "Managed by HEMS \u00b7 waiting for readings")
         self.state.batteries = (UNIT,)
-        self.assertEqual(self.controller.unit_status("battery"), "Managed by HEMS")
-        self.assertTrue(self.native.active)
+        self.assertEqual(unit_status(self.controller.status(), "battery"), "Managed by HEMS")
+        self.assertTrue(self.controller.discharge_active)
 
     def test_enabled_management_retries_other_batteries_when_one_is_already_armed(self):
         self.add_unit('other')
         self.frame = replace(self.frame, batteries=(UNIT, replace(UNIT, key='other', mode=WorkMode.MANUAL)))
         self.controller.start_automatic()
-        self.assertEqual(set(self.native.armed), {'battery'})
+        self.assertEqual(set(self.controller._armed), {'battery'})
         self.frame = replace(self.frame, batteries=self.fleet)
         self.controller._resume_saved_controls()
-        self.assertEqual(set(self.native.armed), {'battery', 'other'})
+        self.assertEqual(set(self.controller._armed), {'battery', 'other'})
 
     def report(self, now, cap, *, grid=300, charge_w=0):
         self.utcnow.return_value = now
@@ -261,7 +260,7 @@ class BatteryFleetTests(unittest.IsolatedAsyncioTestCase):
         ticks = iter((now, now, now + timedelta(seconds=1)))
         settled = now + timedelta(seconds=6)
         with patch("hems.control.executor.dt_util.utcnow", side_effect=lambda: next(ticks, settled)):
-            self.live.observe(self.frame, self.native, self.top_up)
+            self.live.observe(self.frame, self.controller, self.top_up)
             await self.native._task
 
     async def test_unconfirmed_write_recovers_from_the_device_cap(self):
@@ -276,20 +275,20 @@ class BatteryFleetTests(unittest.IsolatedAsyncioTestCase):
                 self.adapter.write_discharge = AsyncMock(side_effect=lose_connection)
                 with self.assertLogs("hems.control.executor", level="WARNING"):
                     await self.run_write(NOW)
-                self.assertTrue(self.native.active)
+                self.assertTrue(self.controller.discharge_active)
                 self.assertTrue(self.controller.automatic_enabled)
                 self.assertTrue(self.native.busy)
-                self.assertFalse(self.native.last_confirmed_w)
+                self.assertFalse(self.controller._last_confirmed_w)
 
                 self.report(NOW + timedelta(seconds=20), 0)
-                self.live.observe(self.frame, self.native, self.top_up)
+                self.live.observe(self.frame, self.controller, self.top_up)
                 self.assertIsNone(self.native._task)
                 self.adapter.write_discharge.assert_awaited_once()
 
                 now = NOW + timedelta(seconds=45)
                 self.report(now, 500 if applied else 300)
                 if applied:
-                    self.live.observe(self.frame, self.native, self.top_up)
+                    self.live.observe(self.frame, self.controller, self.top_up)
                     self.assertIsNone(self.native._task)
                     self.adapter.write_discharge.assert_awaited_once()
                 else:
@@ -298,7 +297,7 @@ class BatteryFleetTests(unittest.IsolatedAsyncioTestCase):
                     ))
                     await self.run_write(now)
                     self.adapter.write_discharge.assert_awaited_once_with("battery", 500, "number.battery", ANY)
-                    self.assertEqual(self.native.last_confirmed_w["battery"], 500)
+                    self.assertEqual(self.controller._last_confirmed_w["battery"], 500)
 
     async def test_automatic_management_uses_new_reports_after_restart(self):
         self.controller.start_automatic()
@@ -307,7 +306,7 @@ class BatteryFleetTests(unittest.IsolatedAsyncioTestCase):
         self.adapter.write_discharge = AsyncMock()
         self.utcnow.return_value = NOW + timedelta(seconds=5)
         self.controller._resume_saved_controls()
-        self.live.observe(replace(self.frame, now=self.utcnow.return_value), self.native, self.top_up)
+        self.live.observe(replace(self.frame, now=self.utcnow.return_value), self.controller, self.top_up)
         await self.native._task
         self.adapter.write_discharge.assert_not_awaited()
 
@@ -323,11 +322,11 @@ class BatteryFleetTests(unittest.IsolatedAsyncioTestCase):
                 self.controller.start_automatic()
                 self.report(NOW, 0)
                 self.adapter.write_discharge = AsyncMock()
-                self.live.observe(self.frame, self.native, self.top_up)
+                self.live.observe(self.frame, self.controller, self.top_up)
                 self.report(NOW, cap, grid=grid)
                 await self.native._task
                 self.adapter.write_discharge.assert_not_awaited()
-                self.assertTrue(self.native.active)
+                self.assertTrue(self.controller.discharge_active)
 
     async def test_charge_setting_edit_keeps_confirmed_discharge_cap(self):
         self.controller.start_automatic()
@@ -336,34 +335,34 @@ class BatteryFleetTests(unittest.IsolatedAsyncioTestCase):
             NOW + timedelta(seconds=6), 500, charge_w=250
         ))
         await self.run_write(NOW)
-        self.assertEqual(self.native.last_confirmed_w["battery"], 500)
-        self.assertTrue(self.native.active)
+        self.assertEqual(self.controller._last_confirmed_w["battery"], 500)
+        self.assertTrue(self.controller.discharge_active)
 
     def test_stop_hems_disarms_all_batteries_and_releases_top_up(self):
         self.add_unit('other')
         self.controller.start_automatic()
         self.controller.stop_automatic()
-        self.assertEqual(self.native.armed, set())
+        self.assertEqual(self.controller._armed, set())
         self.top_up.disable.assert_called_once_with()
         self.adapter.write_discharge.assert_not_called()
 
     def test_automatic_switch_off_leaves_separate_top_up_enabled(self):
         self.controller.start_automatic()
         self.controller.stop_automatic(include_top_up=False)
-        self.assertEqual(self.native.armed, set())
+        self.assertEqual(self.controller._armed, set())
         self.top_up.disable.assert_not_called()
 
     def test_strategy_reports_live_decisions_and_clears_when_disarmed(self):
-        self.assertEqual(self.controller.battery_strategy_state, 'inactive')
+        self.assertEqual(battery_strategy(self.controller.status()), 'inactive')
         self.controller.start_automatic()
-        self.assertEqual(self.controller.battery_strategy_state, 'waiting')
+        self.assertEqual(battery_strategy(self.controller.status()), 'waiting')
         for strategy in (Strategy.PRESERVE, Strategy.SOLAR, Strategy.SELF_CONSUMPTION,
                          Strategy.CAPACITY, Strategy.DEGRADED):
             self.state.live = LiveControlResult(armed=True, plan=BatteryPlan(strategy))
-            self.assertEqual(self.controller.battery_strategy_state, strategy.value)
+            self.assertEqual(battery_strategy(self.controller.status()), strategy.value)
         self.controller.stop_automatic()
         # A previous plan must never appear as an active decision after Stop.
-        self.assertEqual(self.controller.battery_strategy_state, 'inactive')
+        self.assertEqual(battery_strategy(self.controller.status()), 'inactive')
 
     def test_top_up_ownership_takes_priority_over_discharge_strategy(self):
         self.controller.start_automatic()
@@ -371,14 +370,14 @@ class BatteryFleetTests(unittest.IsolatedAsyncioTestCase):
         self.top_up.engaged = True
         self.top_up.enabled = True
         self.top_up.status = 'Starting top-up'
-        self.assertEqual(self.controller.battery_strategy_state, 'waiting')
+        self.assertEqual(battery_strategy(self.controller.status()), 'waiting')
         self.top_up.status = 'Charging'
-        self.assertEqual(self.controller.battery_strategy_state, 'top_up')
-        self.assertEqual(self.controller.battery_control_status, 'Charging')
+        self.assertEqual(battery_strategy(self.controller.status()), 'top_up')
+        self.assertEqual(battery_control_status(self.controller.status()), 'Charging')
         self.top_up.status = 'Releasing RS485 control'
-        self.assertEqual(self.controller.battery_strategy_state, 'releasing_top_up')
+        self.assertEqual(battery_strategy(self.controller.status()), 'releasing_top_up')
         self.top_up.engaged = False
-        self.assertEqual(self.controller.battery_strategy_state, Strategy.SELF_CONSUMPTION.value)
+        self.assertEqual(battery_strategy(self.controller.status()), Strategy.SELF_CONSUMPTION.value)
 
     def test_capacity_status_keeps_other_batteries_available_during_recovery(self):
         self.controller.start_automatic()
@@ -389,8 +388,8 @@ class BatteryFleetTests(unittest.IsolatedAsyncioTestCase):
         self.state.live = LiveControlResult(armed=True, plan=BatteryPlan(
             Strategy.CAPACITY, targets=(Target('other', 10, discharge_w=800),),
         ))
-        self.assertEqual(self.controller.battery_strategy_state, 'capacity')
-        self.assertEqual(self.controller.battery_control_status,
+        self.assertEqual(battery_strategy(self.controller.status()), 'capacity')
+        self.assertEqual(battery_control_status(self.controller.status()),
                          'Peak protection \u00b7 no battery support confirmed')
         self.top_up.engaged = False
         self.assertEqual(self.coordinator.capacity_status, 'Available to help limit quarter-hour import')
@@ -417,18 +416,18 @@ class BatteryFleetTests(unittest.IsolatedAsyncioTestCase):
         self.state.live = LiveControlResult(armed=True, plan=BatteryPlan(
             Strategy.CAPACITY, targets=(Target('battery', 10, discharge_w=500),),
         ))
-        self.assertEqual(self.controller.battery_control_status,
+        self.assertEqual(battery_control_status(self.controller.status()),
                          'Peak protection \u00b7 no battery support confirmed')
-        self.native.owned_capacity.add('battery')
+        self.controller._owned_support.add('battery')
         self.state.batteries = (replace(UNIT, max_discharge_w=500),)
-        self.assertEqual(self.controller.battery_control_status,
+        self.assertEqual(battery_control_status(self.controller.status()),
                          'Peak support cap confirmed \u00b7 no discharge measured')
         self.state.batteries = (replace(self.state.batteries[0], ac=Reading(400, NOW)),)
-        self.assertEqual(self.controller.battery_control_status,
+        self.assertEqual(battery_control_status(self.controller.status()),
                          'Batteries are helping limit quarter-hour import')
-        self.assertEqual(self.controller.battery_strategy_state, Strategy.CAPACITY.value)
+        self.assertEqual(battery_strategy(self.controller.status()), Strategy.CAPACITY.value)
         self.controller.stop_automatic()
-        self.assertEqual(self.controller.battery_strategy_state, "inactive")
+        self.assertEqual(battery_strategy(self.controller.status()), "inactive")
 
 
 if __name__ == '__main__':

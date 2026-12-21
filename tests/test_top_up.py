@@ -3,7 +3,7 @@
 import support  # noqa: F401
 import asyncio
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -14,8 +14,8 @@ from hems.const import DEFAULT_TOP_UP_POWER_W, TOP_UP_POWER, TOP_UP_TARGET
 from hems.models.readings import MeterSnapshot, Reading
 from hems.settings import number_value, update_number
 from hems.planning.capacity import CapacityAssessment, CapacityEngine, Risk
-from hems.models.battery import Battery, DischargeCommand, FleetSnapshot, NativeRange, Setting, Strategy, WorkMode
-from hems.models.charging import ChargeActivity
+from hems.models.battery import Battery, DischargeCommand, NativeRange, Setting, Strategy, WorkMode
+from hems.models.charging import ChargeActivity, ChargeRequest
 from hems.planning.charging import ChargeInputs, ChargingPolicy
 from hems.planning.capacity import quarter_at
 
@@ -23,7 +23,8 @@ with home_assistant_boundaries():
     from homeassistant.core import Context
     from homeassistant.exceptions import HomeAssistantError
     from hems.control.top_up import AWAITING_CHARGE_REQUEST, TopUpController, TopUpFrame, next_battery
-    from hems.control.executor import MarstekServiceAdapter, NativeExecutor
+    from hems.control.executor import NativeExecutor
+    from hems.control.marstek_adapter import MarstekServiceAdapter
     from hems.telemetry.marstek import TopUpControls
 
 
@@ -45,8 +46,10 @@ class ChargingScenario:
 
     def battery_frame(self, controller, policy):
         activity = controller.activity(self.batteries, available=not self.native_busy)
-        approval = policy.observe(ChargeInputs(self.now, self.grid, self.capacity, activity))
-        return TopUpFrame(self.now, self.batteries, self.native_busy, approval)
+        request = policy.observe(
+            ChargeInputs(self.now, self.grid, self.capacity, activity), target_soc=controller.target_soc,
+        )
+        return TopUpFrame(self.now, self.batteries, self.native_busy, request)
 
 
 def frame(grid=1900, ac=0, cap=1200):
@@ -81,6 +84,41 @@ class TopUpPowerTests(unittest.IsolatedAsyncioTestCase):
 
     def battery_frame(self, scenario):
         return scenario.battery_frame(self.top_up, self.policy)
+
+    def test_request_expires_at_the_local_off_peak_stop_buffer(self):
+        now = NOW.replace(hour=5, minute=59, second=15)
+        capacity = replace(
+            assessment(Risk.WITHIN_TARGET), quarter=quarter_at(now),
+            remaining_allowed_average_w=2500,
+            evidence=replace(assessment().evidence, as_of=now),
+        )
+        policy = ChargingPolicy(timezone(timedelta(hours=1)))
+        request = policy.observe(
+            ChargeInputs(now, Reading(1900, now), capacity, ChargeActivity(500, None, False, True)),
+            target_soc=50,
+        )
+        end = now + timedelta(seconds=15)
+        self.assertEqual((request.target_soc, request.power_w), (50, 500))
+        self.assertEqual(request.deadline(now, starting=False), end)
+        self.assertIsNone(request.deadline(end, starting=False, confirmed=True))
+
+    def test_controller_uses_target_and_power_from_a_charge_request(self):
+        state = frame()
+        batteries = tuple(replace(unit, soc=45) for unit in state.batteries)
+        end = NOW + timedelta(seconds=10)
+        request = ChargeRequest(50, 600, end, end)
+
+        def capture(coro, name):
+            coro.close()
+            return object()
+
+        self.hass.async_create_background_task = capture
+        self.top_up.enabled = True
+        self.top_up._value = Mock(return_value='off')
+        self.top_up.observe(TopUpFrame(NOW, batteries, False, request))
+        self.assertEqual(self.top_up.status, 'Starting top-up')
+        self.assertEqual(self.top_up.charge_w, 600)
+        self.assertEqual(self.top_up._active_target(), 50)
 
     def test_setting_default_and_validation(self):
         self.assertEqual(number_value({}, TOP_UP_POWER), DEFAULT_TOP_UP_POWER_W)
@@ -1137,17 +1175,15 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
         command = DischargeCommand('0', 500, peak=True)
         adapter = Mock(discharge_entity=Mock(return_value='number.discharge_0'),
+                       read_battery=Mock(return_value=self.units['0']),
                        read_discharge=Mock(return_value=Reading(0, self.now)),
                        write_discharge=AsyncMock())
-        self.native = NativeExecutor(self.hass, adapter, lambda now: frame,
-                                     lambda frame: command, Mock())
-        self.native.armed.add('0')
+        self.native = NativeExecutor(self.hass, adapter, Mock(return_value=True), Mock())
         self.now += timedelta(seconds=31)
-        frame = FleetSnapshot(now=self.now, batteries=tuple(self.units.values()))
         with patch.object(self.hass, 'async_create_background_task', lambda coro, name: asyncio.Task(
             coro, loop=asyncio.get_running_loop(), name=name, eager_start=True,
         )):
-            self.native.schedule(frame, command)
+            self.native.schedule(self.now, command, 0)
             await self.native._task
         adapter.write_discharge.assert_not_awaited()
 
@@ -1195,18 +1231,25 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 grid=self.current.grid, counter=Reading(1000, now), fleet=tuple(self.units.values()),
                 executor=self.native)
 
-        self.native = NativeExecutor(self.hass, self.top_up._adapter,
-            live_frame, lambda frame: self.pipeline.candidate(frame, self.native, self.top_up), Mock())
+        fleet = self.pipeline.fleet
+        fleet._adapter = self.top_up._adapter
+        fleet._top_up = self.top_up
+        self.native = NativeExecutor(
+            self.hass, self.top_up._adapter, fleet._authorize_discharge, fleet._discharge_finished,
+        )
+        fleet._native = self.native
+        fleet._recheck_discharge = lambda now, power: live_frame(now).request(power, {})
+        fleet._read_fleet = lambda now: fleet._fleet_snapshot(now, tuple(self.units.values()))
         for key in self.units:
             if offline and key == blocked:
                 continue
-            self.native.arm(key)
+            fleet._arm(key)
 
         live = None
 
         def evaluate():
             nonlocal live
-            live = self.pipeline.observe(live_frame(self.now), self.native, self.top_up)
+            live = self.pipeline.observe(live_frame(self.now), fleet, self.top_up)
             self.current = replace(self.current, native_busy=self.native.busy)
 
         self.on_report = evaluate
@@ -1216,10 +1259,10 @@ class TopUpRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.report(30)
             if self.native._task is not None:
                 await asyncio.wait_for(self.native._task, 2)
-            if expected <= self.native.owned_capacity:
+            if expected <= fleet._owned_support:
                 break
         self.assertEqual(live.plan.strategy, Strategy.CAPACITY)
-        self.assertEqual(self.native.owned_capacity, expected)
+        self.assertEqual(fleet._owned_support, expected)
         commands = [data for _, service, data in self.writes if service == 'set_value'
                     and data['entity_id'].startswith('number.discharge_')]
         self.assertEqual({data['entity_id'] for data in commands},

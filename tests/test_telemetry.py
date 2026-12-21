@@ -226,12 +226,14 @@ class TelemetryTests(unittest.IsolatedAsyncioTestCase):
     def test_refresh_collects_once_for_live_control(self):
         coordinator = self.coordinator()
         fleet = coordinator.fleet
-        fleet._native.armed = {'battery'}
-        fleet._native.prepare = Mock(return_value=False)
-        with patch.object(fleet._telemetry, 'batteries', wraps=fleet._telemetry.batteries) as read:
+        fleet._armed = {'battery'}
+        with (
+            patch.object(fleet._telemetry, 'batteries', wraps=fleet._telemetry.batteries) as read,
+            patch.object(fleet, 'apply_discharge', wraps=fleet.apply_discharge) as apply,
+        ):
             coordinator.refresh_snapshot()
         read.assert_called_once_with(NOW)
-        frame = fleet._native.prepare.call_args.args[0]
+        frame = apply.call_args.args[0]
         self.assertEqual(frame.batteries, coordinator.data.fleet)
         self.assertEqual(frame.now, coordinator.data.evaluated_at)
 
@@ -319,7 +321,7 @@ class TelemetryTests(unittest.IsolatedAsyncioTestCase):
 
         fleet.stop_automatic(include_top_up=False)
         fleet.start_automatic()
-        self.assertTrue(native.active)
+        self.assertTrue(fleet.discharge_active)
 
         now += timedelta(seconds=1)
         self.states[ROLES['ac_power']] = state(0, 'W', reported=now)
@@ -343,7 +345,7 @@ class TelemetryTests(unittest.IsolatedAsyncioTestCase):
         read.assert_called_once_with(now)
         write.assert_awaited_once()
         self.assertEqual(write.await_args.args, ('number', 'set_value', {'entity_id': cap_entity, 'value': 800}))
-        self.assertEqual(native.last_confirmed_w, {'battery': 800})
+        self.assertEqual(fleet.last_confirmed_w, {'battery': 800})
         self.assertFalse(native.busy)
 
     def test_peak_reserve_is_saved_and_loaded_after_setup(self):
@@ -355,7 +357,7 @@ class TelemetryTests(unittest.IsolatedAsyncioTestCase):
         coordinator.fleet.set_number('peak_soc_reserve', 30)
         reloaded = HemsCoordinator(self.hass, coordinator.config_entry)
         self.assertEqual(number_value(reloaded.config_entry.options, 'peak_soc_reserve'), 30)
-        self.assertFalse(reloaded.fleet._native.active)
+        self.assertFalse(reloaded.fleet.discharge_active)
 
     def test_executor_precheck_reads_new_values_instead_of_published_data(self):
         coordinator = self.coordinator()
@@ -365,14 +367,14 @@ class TelemetryTests(unittest.IsolatedAsyncioTestCase):
         self.states['sensor.custom_grid'] = state('700', 'W')
         self.states['sensor.custom_soc'] = state('72', '%')
         frame = coordinator.fleet._read_fleet(NOW)
-        goal = coordinator._recheck_discharge(NOW, coordinator.fleet._power(frame))
+        goal = coordinator._recheck_discharge(NOW, coordinator.fleet.discharge_power(frame))
         self.assertEqual(goal.watts, 700)
         self.assertEqual(frame.batteries[0].soc, 72)
         self.assertIs(coordinator.data, published)
         self.assertEqual(published.meter.power.value, -800)
         self.states.pop('sensor.custom_import')
         self.assertEqual(
-            coordinator._recheck_discharge(NOW, coordinator.fleet._power(frame)).strategy.value,
+            coordinator._recheck_discharge(NOW, coordinator.fleet.discharge_power(frame)).strategy.value,
             'degraded',
         )
 

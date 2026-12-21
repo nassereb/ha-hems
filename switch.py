@@ -11,7 +11,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from . import HemsConfigEntry
 from .const import AUTOMATIC_MANAGEMENT, CAPACITY_PROTECTION, DOMAIN
 from .coordinator import HemsCoordinator
-from .control.executor import async_require_admin
+from .control.access import async_require_admin
 
 
 async def async_setup_entry(

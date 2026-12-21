@@ -1,6 +1,5 @@
-"""Power authorization exchanged between household policy and battery control."""
+"""Charging orders and battery feedback shared with household control."""
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -16,9 +15,21 @@ class ChargeActivity:
 
 
 @dataclass(frozen=True, slots=True)
-class ChargePermission:
-    """Household approval to start or continue a charge at the reported power."""
+class ChargeRequest:
+    """Charge toward a fleet target, with explicit deadlines for starting and running."""
 
-    may_start: bool
-    can_continue: Callable[[datetime, float, bool], bool]
-    next_check: Callable[[datetime], datetime]
+    target_soc: int
+    power_w: int
+    start_before: datetime | None
+    run_before: datetime | None
+    confirmed_window: tuple[datetime, datetime] | None = None
+
+    def deadline(self, now: datetime, *, starting: bool, confirmed: bool = False) -> datetime | None:
+        deadline = self.start_before if starting else self.run_before
+        if deadline is not None and now < deadline:
+            return deadline
+        if not starting and confirmed and self.confirmed_window is not None:
+            starts, expires = self.confirmed_window
+            if starts <= now < expires:
+                return expires
+        return None
