@@ -184,22 +184,21 @@ class TelemetryTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(batteries.args[1], set(ROLES.values()))
 
-    def test_top_up_binds_charge_to_soc_separately_from_general_charge_cutoff(self):
+    def test_top_up_binds_forcible_power_separately_from_max_charge_power(self):
         charging = {
             **ROLES, 'rs485_control_mode': 'switch.renamed_rs485',
             'force_mode': 'select.renamed_force',
-            'charge_to_soc': 'number.renamed_target',
-            'charging_cutoff_capacity': 'number.renamed_general_cutoff',
+            'set_charge_power': 'number.renamed_power',
         }
         with patch('hems.telemetry.marstek.roles', return_value=charging):
             telemetry = MarstekTelemetry(self.hass, OPTIONS['battery_devices'])
             controls = telemetry.top_up_controls()['battery']
-            self.assertEqual(controls.soc_target, 'number.renamed_target')
-            self.assertIn('number.renamed_target', telemetry.entity_ids)
-        charging.pop('charge_to_soc')
+            self.assertEqual(controls.power, 'number.renamed_power')
+            self.assertIn('number.renamed_power', telemetry.entity_ids)
+        charging.pop('set_charge_power')
         with patch('hems.telemetry.marstek.roles', return_value=charging):
             controls = telemetry.top_up_controls()['battery']
-            self.assertIsNone(controls.soc_target)  # Stop controls remain usable.
+            self.assertIsNone(controls.power)  # Stop controls remain usable.
 
     def coordinator(self):
         entry = SimpleNamespace(data=BINDINGS, options=OPTIONS, entry_id='test')

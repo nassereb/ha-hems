@@ -11,21 +11,14 @@ from ..const import DEFAULT_TOP_UP_POWER_W, TOP_UP_POWER
 from ..models.battery import IDLE_W, UNIT_LIMIT_W, Battery, Setting, WorkMode
 from ..models.readings import Reading
 from ..settings import NUMBERS
-from ..telemetry.entities import fresh_state
-from ..telemetry.marstek import TOP_UP_MAX_AGE, MarstekTelemetry, TopUpControls, top_up_soc_range
-
-_SELF_CONSUMPTION_CHARGE_W = 2500
-
-
-def self_consumption_charge_limit(unit: Battery | None) -> int | None:
-    native = unit.capabilities.charge_w if unit is not None else None
-    return native.below(_SELF_CONSUMPTION_CHARGE_W) if native is not None else None
+from ..telemetry.entities import fresh_state, read_number
+from ..telemetry.marstek import TOP_UP_MAX_AGE, MarstekTelemetry, TopUpControls, forcible_charge_power
 
 
 class MarstekServiceAdapter:
     """Translate validated battery changes into existing HA entity services.
 
-    Rechecks entity bindings and allowed values for ordinary control, native SOC
+    Rechecks entity bindings and allowed values for ordinary control, forcible
     charging and the Self Consumption handoff; does not write raw registers.
     """
 
@@ -63,9 +56,7 @@ class MarstekServiceAdapter:
         service: str,
         *,
         charge_w: int = DEFAULT_TOP_UP_POWER_W,
-        resetting_limit: bool = False,
         handover_context: Context | None = None,
-        goal_soc: int | None = None,
         **data: Any,
     ) -> None:
         """Only the validated top-up charge override may use these force controls."""
@@ -82,36 +73,25 @@ class MarstekServiceAdapter:
         current = self._telemetry.top_up_controls().get(key)
         if (
             current is None
-            or (current.control, current.mode, current.charge_limit)
-            != (controls.control, controls.mode, controls.charge_limit)
-            or entity == controls.soc_target and current.soc_target != controls.soc_target
+            or (current.control, current.mode) != (controls.control, controls.mode)
         ):
             raise HomeAssistantError(invalid_command)
 
         handover = handover_context is not None
         if handover or (entity, service, data) not in allowed:
-            soc_write = entity == controls.soc_target and service == "set_value"
-            limit_write = entity == controls.charge_limit and service == "set_value"
-            if not (handover or soc_write or limit_write):
+            set_power = controls.power is not None and (entity, service) == (controls.power, "set_value")
+            start_charge = (entity, service, data) == (controls.mode, "select_option", {"option": "charge"})
+            if not (handover or set_power or start_charge):
                 raise HomeAssistantError(invalid_command)
             now = dt_util.utcnow()
             unit = self._telemetry.battery(key, now)
-            if unit is None or unit.ac is None or not unit.ac.is_fresh(now, TOP_UP_MAX_AGE):
+            force = fresh_state(self._hass, controls.mode, now, TOP_UP_MAX_AGE)
+            if (
+                unit is None or unit.ac is None or not unit.ac.is_fresh(now, TOP_UP_MAX_AGE)
+                or abs(unit.ac.value) > IDLE_W or unit.max_discharge_w != 0
+                or force is None or force.state != "standby"
+            ):
                 raise HomeAssistantError(invalid_command)
-
-            if handover or soc_write:
-                force = fresh_state(self._hass, controls.mode, now, TOP_UP_MAX_AGE)
-                if (
-                    force is None or force.state != "standby"
-                    or not -IDLE_W <= unit.ac.value <= IDLE_W or unit.max_discharge_w != 0
-                ):
-                    raise HomeAssistantError(invalid_command)
-            if not handover:
-                rs485 = fresh_state(self._hass, controls.control, now, TOP_UP_MAX_AGE)
-                if unit.mode is not WorkMode.SELF or rs485 is None or rs485.state != (
-                    "on" if soc_write else "off"
-                ):
-                    raise HomeAssistantError(invalid_command)
 
             if handover:
                 mode_entity = self._telemetry.control_entity(key, Setting.MODE)
@@ -123,31 +103,20 @@ class MarstekServiceAdapter:
                     and mode is not None and mode.state == unit.mode.value
                     and data == {"option": WorkMode.SELF.value}
                 )
-            elif soc_write:
-                native = top_up_soc_range(self._hass, controls, now)
-                permitted = (
-                    type(goal_soc) is int and 10 <= goal_soc <= 100
-                    and data == {"value": goal_soc} and type(data.get("value")) is int
-                    and native is not None and native.accepts(goal_soc)
-                    and unit.soc is not None and unit.soc < goal_soc
-                    and unit.max_charge_w is not None and 0 < unit.max_charge_w <= charge_w
-                )
-            elif resetting_limit:
-                value = data.get("value")
-                permitted = (
-                    type(value) is int
-                    and value == self_consumption_charge_limit(unit)
-                    and abs(unit.ac.value) <= IDLE_W
-                )
             else:
-                value = data.get("value")
-                native = unit.capabilities.charge_w
-                permitted = (
-                    type(value) is int
-                    and 0 < value <= charge_w
-                    and native is not None and native.accepts(value)
-                    and unit.ac.value >= -IDLE_W
-                )
+                rs485 = fresh_state(self._hass, controls.control, now, TOP_UP_MAX_AGE)
+                expected = forcible_charge_power(self._hass, current, charge_w)
+                if (
+                    controls.power != current.power or unit.mode is not WorkMode.SELF or unit.soc is None
+                    or rs485 is None or rs485.state != "on" or not expected
+                ):
+                    raise HomeAssistantError(invalid_command)
+                if set_power:
+                    permitted = type(data.get("value")) is int and data == {"value": expected}
+                else:
+                    state = fresh_state(self._hass, controls.power, now, TOP_UP_MAX_AGE)
+                    power = read_number(state, {"W": 1.0}, implicit_unit="W")
+                    permitted = power is not None and power.value == expected
             if not permitted:
                 raise HomeAssistantError(invalid_command)
 

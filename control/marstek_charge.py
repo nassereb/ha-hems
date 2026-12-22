@@ -1,4 +1,4 @@
-"""Start and release one Marstek battery's native Charge to SOC override."""
+"""Start and release forcible charging on one Marstek battery."""
 
 import asyncio
 from collections.abc import Awaitable, Callable
@@ -8,12 +8,11 @@ from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
-from ..const import MAX_TOP_UP_POWER_W
 from ..models.battery import IDLE_W, Battery, Setting, WorkMode
 from ..models.readings import Reading
 from ..telemetry.entities import fresh_state
-from ..telemetry.marstek import TOP_UP_MAX_AGE, MarstekTelemetry, TopUpControls, top_up_soc_range
-from .marstek_adapter import MarstekServiceAdapter, self_consumption_charge_limit
+from ..telemetry.marstek import TOP_UP_MAX_AGE, MarstekTelemetry, TopUpControls, forcible_charge_power
+from .marstek_adapter import MarstekServiceAdapter
 
 _WRITE_TIMEOUT = 15
 _DRIVER_ECHO = timedelta(seconds=4)
@@ -37,17 +36,13 @@ class MarstekChargeSession:
         self._controls = controls
         self._read_battery = read_battery
         self.needs_release = False
-        self.target_soc: int | None = None
-        self._confirmed_limit: int | None = None
-        self._target_after: datetime | None = None
+        self._setpoint: int | None = None
+        self._charge_after: datetime | None = None
         self._handover: Context | None = None
 
     def rebind(self, controls: TopUpControls) -> None:
         """Use refreshed bindings for the same battery on a release retry."""
         self._controls = controls
-
-    def owns_limit_change(self, value: str | float) -> bool:
-        return self.needs_release and value in (self.watts, self_consumption_charge_limit(self._read_battery()))
 
     def owns_mode_change(self, value: str | float, context: Context) -> bool:
         handover = self._handover
@@ -56,34 +51,14 @@ class MarstekChargeSession:
             or context.user_id is None and context.parent_id is None
         )
 
-    def target_for_start(self, goal: float, soc: float) -> int:
+    async def start(self, wait: WaitForReport) -> None:
         controls = self._controls
         now = dt_util.utcnow()
         if self._value(controls.mode, now) not in {"standby", "charge"}:
             raise HomeAssistantError("Unsupported force mode before charging")
-        native = top_up_soc_range(self._hass, controls, now)
-        target = native.below(goal) if native is not None else None
-        if target is None or target <= soc:
-            raise HomeAssistantError("A supported native Charge to SOC target is required")
-        return target
-
-    async def prepare_limit(self, wait: WaitForReport) -> None:
-        unit = self._read_battery()
-        current = unit.max_charge_w if unit else None
-        if current is None or not 0 < current <= MAX_TOP_UP_POWER_W or current != int(current):
-            raise HomeAssistantError("Fresh native charge limit is required")
-        limit = min(int(current), self.watts)
-        entity = self._controls.charge_limit
-        if current > self.watts:
-            self.needs_release = True  # A timed-out write may have taken effect.
-            after = await self._write(entity, "set_value", value=self.watts)
-            await wait(lambda: self._confirmed(entity, self.watts, after))
-        elif not self._confirmed(entity, limit, dt_util.utcnow() - TOP_UP_MAX_AGE):
-            raise HomeAssistantError("Native charge limit is unconfirmed")
-        self._confirmed_limit = limit
-
-    async def start(self, target: int, wait: WaitForReport) -> None:
-        controls = self._controls
+        setpoint = forcible_charge_power(self._hass, controls, self.watts)
+        if controls.power is None or not setpoint:
+            raise HomeAssistantError("Forcible Charge Power is unavailable or outside its supported range")
         self.needs_release = True
         control_after = await self._write(controls.control, "turn_on")
         # Clear any retained force command before waiting for a poll.
@@ -93,51 +68,31 @@ class MarstekChargeSession:
             and self._confirmed(controls.mode, "standby", standby_after)
             and self._idle(standby_after)
         ))
-        # Charge to SOC uses the charge ceiling. Forcible Charge is a separate mode.
-        self.target_soc = target
-        self._target_after = await self._write(controls.soc_target, "set_value", value=target, goal_soc=target)
-        await wait(lambda: self._target_confirmed() and (
-            self.charging() or self.at_target() and self.stopped()
-        ))
-
-    def at_target(self) -> bool:
-        unit = self._read_battery()
-        return (
-            self.target_soc is not None and unit is not None
-            and unit.soc is not None and unit.soc >= self.target_soc
-        )
+        power_after = await self._write(controls.power, "set_value", value=setpoint)
+        await wait(lambda: self._confirmed(controls.power, setpoint, power_after))
+        self._setpoint = setpoint
+        self._charge_after = await self._write(controls.mode, "select_option", option="charge")
+        await wait(lambda: self._confirmed(controls.mode, "charge", self._charge_after) and self.charging())
 
     def charging(self, after: datetime | None = None) -> bool:
-        after = self._target_after if after is None else after
+        after = self._charge_after if after is None else after
         ac = self._fresh_power(self._read_battery(), after)
         return ac is not None and -self.watts <= ac.value < -IDLE_W
 
-    def stopped(self) -> bool:
-        return self._idle(self._target_after)
-
-    def check_limits(self) -> None:
+    def check_power(self) -> None:
         unit = self._read_battery()
-        if unit and unit.ac and unit.ac.value < -self.watts:
+        if unit and unit.ac and unit.ac.value < -(self._setpoint or self.watts):
             raise HomeAssistantError("Observed charging exceeded the top-up power limit")
-        if self._confirmed_limit is not None and not self._confirmed(
-            self._controls.charge_limit, self._confirmed_limit, dt_util.utcnow() - TOP_UP_MAX_AGE,
-        ):
-            raise HomeAssistantError("Native charge ceiling changed or went stale")
 
     def check_active(self) -> None:
         controls = self._controls
         now = dt_util.utcnow()
         control, mode = self._value(controls.control, now), self._value(controls.mode, now)
-        if control == "off" or mode is not None and mode != "standby":
-            raise HomeAssistantError("RS485 override changed during charging")
-        if not self._target_confirmed():
-            raise HomeAssistantError("Native Charge to SOC target changed or went stale")
-        if control is None or mode is None:
+        if control != "on" or mode != "charge":
             raise HomeAssistantError("The charging controls changed")
-        self.check_limits()
-
-    def _target_confirmed(self) -> bool:
-        return self._confirmed(self._controls.soc_target, self.target_soc, self._target_after)
+        if not self._confirmed(controls.power, self._setpoint, now - TOP_UP_MAX_AGE):
+            raise HomeAssistantError("Forcible Charge Power changed or went stale")
+        self.check_power()
 
     async def release(self, wait: WaitForReport) -> None:
         self.needs_release = True
@@ -167,14 +122,13 @@ class MarstekChargeSession:
             ))
         finally:
             self._handover = None
-        limit = self_consumption_charge_limit(self._read_battery())
-        if limit is None:
-            raise HomeAssistantError("Self Consumption charge limit is unavailable")
-        entity = self._controls.charge_limit
-        if not self._confirmed(entity, limit, dt_util.utcnow() - TOP_UP_MAX_AGE):
-            cap_after = await self._write(entity, "set_value", value=limit, resetting_limit=True)
-            await wait(lambda: self._confirmed(entity, limit, cap_after))
         self.needs_release = False
+
+    async def stop_on_shutdown(self) -> None:
+        try:
+            await self._write(self._controls.mode, "select_option", option="standby")
+        finally:
+            await self._write(self._controls.control, "turn_off")
 
     async def _write(self, entity: str, service: str, **data) -> datetime:
         async with asyncio.timeout(_WRITE_TIMEOUT):

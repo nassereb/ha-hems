@@ -1,4 +1,4 @@
-"""Supervise charging through Marstek's native SOC target.
+"""Supervise off-peak charging and stop at the HEMS SOC target.
 
 Charges one battery per balancing step within the requested deadline, then verifies
 the return to Self Consumption. Failed releases retain ownership and retry.
@@ -23,7 +23,7 @@ from ..const import (
 )
 from ..settings import NUMBERS
 from ..telemetry.entities import fresh_state
-from ..telemetry.marstek import TOP_UP_MAX_AGE, MarstekTelemetry, TopUpControls, top_up_soc_range
+from ..telemetry.marstek import TOP_UP_MAX_AGE, MarstekTelemetry, TopUpControls
 from .marstek_adapter import MarstekServiceAdapter
 from .marstek_charge import MarstekChargeSession
 
@@ -65,7 +65,7 @@ class _PauseTopUp(Exception):
 
 
 class TopUpController:
-    """Own a charging step from native target setup through verified release.
+    """Own a charging step through its target and verified release.
 
     Watches power, SOC and the request deadline. Recovery reserves the battery
     until handoff is confirmed.
@@ -88,6 +88,7 @@ class TopUpController:
         self._configured_charge_w = NUMBERS[TOP_UP_POWER].validate(charge_w)
         self._target_soc = NUMBERS[TOP_UP_TARGET].validate(target_soc)
         self._session: MarstekChargeSession | None = None
+        self.step_target_soc: float | None = None
         self._bindings: dict[str, TopUpControls] = {}
         self._frame: TopUpFrame | None = None
         self._charging_confirmed = False
@@ -108,10 +109,6 @@ class TopUpController:
     def charge_w(self) -> int:
         """Keep the active step's power stable through confirmation and release."""
         return self._session.watts if self._session is not None else self._configured_charge_w
-
-    @property
-    def native_target_soc(self) -> int | None:
-        return self._session.target_soc if self._session is not None else None
 
     @property
     def target_soc(self) -> int:
@@ -185,14 +182,24 @@ class TopUpController:
             self._changed()
 
     def close(self) -> None:
+        if self._closed:
+            return
         self._closed = True
         self.disable()
         if self._task:
             self._task.cancel()
 
-    def owns_limit_change(self, key: str, value: str | float) -> bool:
-        session = self._session
-        return session is not None and key == session.key and session.owns_limit_change(value)
+    async def async_close(self) -> None:
+        task = self._task
+        self.close()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+        session, self._session = self._session, None
+        if session is not None and session.needs_release:
+            try:
+                await session.stop_on_shutdown()
+            except (HomeAssistantError, TimeoutError) as err:
+                _LOGGER.warning("Could not stop forcible charging on %s while stopping HEMS: %s", session.key, err)
 
     def owns_mode_change(self, key: str, value: str | float, context: Context) -> bool:
         session = self._session
@@ -216,7 +223,7 @@ class TopUpController:
             return
         if not self.enabled and self._session is None:
             return
-        if self._session is None and any(b.soc_target is None for b in self._bindings.values()):
+        if self._session is None and any(b.power is None for b in self._bindings.values()):
             # An entity enabled after HEMS startup can become ready without a toggle.
             if (bindings := self._complete_bindings()) is not None:
                 self._bindings = bindings
@@ -242,8 +249,8 @@ class TopUpController:
         if any(value != "off" for value in overrides.values()):
             self.status = "Waiting for RS485 readings"
             return
-        if any(b.soc_target is None for b in self._bindings.values()):
-            self.status = "Waiting for Marstek Charge to SOC; enable it on each battery"
+        if any(b.power is None for b in self._bindings.values()):
+            self.status = "Waiting for Marstek Forcible Charge Power; enable it on each battery"
             return
         request = frame.request
         target_soc = self._active_target()
@@ -266,18 +273,10 @@ class TopUpController:
             return
 
         key, goal = choice
-        native = top_up_soc_range(self._hass, self._bindings[key], frame.now)
-        if native is None:
-            self.status = "Waiting for Marstek Charge to SOC; enable it on each battery"
-            return
-        target = native.below(goal)
-        if target is None or target <= frame.battery(key).soc:
-            self.status = "Top-up target is outside the battery's Charge to SOC range"
-            return
         self._session = self._new_session(key, request.power_w)
         self.status = "Starting top-up"
         self._task = self._hass.async_create_background_task(
-            self._run(self._session, target), "HEMS off-peak battery top-up"
+            self._run(self._session, goal), "HEMS off-peak battery top-up"
         )
 
     def _matches_bindings(self, frame: TopUpFrame) -> bool:
@@ -314,14 +313,15 @@ class TopUpController:
             return False
         unit = frame.battery(key) if key else None
         target = frame.request.target_soc
+        if (step := self.step_target_soc) is not None:
+            if step > target:
+                return False
+            target = step
         if unit is not None and unit.soc is not None and unit.soc >= target:
             return False
-        native_target = self.native_target_soc
-        if native_target is not None and native_target > target:
-            return False  # Replace a higher native target before allowing further charging.
         session = self._session
         confirmed = (
-            self._charging_confirmed and native_target is not None and session is not None
+            self._charging_confirmed and session is not None
             and key == session.key and session.charging(now - TOP_UP_MAX_AGE)
         )
         return frame.request.deadline(now, starting=key is None, confirmed=confirmed) is not None
@@ -330,12 +330,12 @@ class TopUpController:
         request = self._frame.request if self._frame is not None else None
         return request.target_soc if request is not None else self.target_soc
 
-    async def _wait_for_report(self) -> None:
+    async def _wait_for_report(self, *, confirmed: bool) -> None:
         """Wake at the command deadline even if telemetry stops arriving."""
         self._reports.clear()
         now = dt_util.utcnow()
         request = self._frame.request
-        deadline = request.deadline(now, starting=False, confirmed=True) if request is not None else None
+        deadline = request.deadline(now, starting=False, confirmed=confirmed) if request is not None else None
         if deadline is not None:
             try:
                 await asyncio.wait_for(self._reports.wait(), max(0.001, (deadline - now).total_seconds()))
@@ -346,13 +346,16 @@ class TopUpController:
         async with asyncio.timeout(_READ_TIMEOUT):
             while True:
                 if session is not None:
-                    session.check_limits()
+                    session.check_power()
                 if self._closed or session is not None and not self._may_continue(session.key):
                     raise _PauseTopUp
                 if check():
                     return
-                self._reports.clear()
-                await self._reports.wait()
+                if session is None:
+                    self._reports.clear()
+                    await self._reports.wait()
+                else:
+                    await self._wait_for_report(confirmed=False)
 
     async def _notification(self, key: str, message: str | None) -> None:
         """Report persistent faults without allowing alert delivery to block recovery."""
@@ -401,20 +404,16 @@ class TopUpController:
         goal = min(goal, self._active_target())
         if not self._may_continue() or unit is None or unit.soc is None or unit.soc >= goal:
             return
-        target = session.target_for_start(goal, unit.soc)
-        wait = partial(self._wait, session=session)
-        await session.prepare_limit(wait)
-        if not self._may_continue():
-            return
-        await session.start(target, wait)
+        self.step_target_soc = goal
+        await session.start(partial(self._wait, session=session))
         self._charging_confirmed = True
         self.status = "Charging"
         self._changed()
-        while not self._closed and not session.at_target():
+        while self._may_continue(session.key):
             session.check_active()
-            if not self._may_continue(session.key) or not session.charging():
+            if not session.charging():
                 break
-            await self._wait_for_report()
+            await self._wait_for_report(confirmed=True)
 
     async def _run(self, session: MarstekChargeSession, goal: float | None = None) -> None:
         """Run a charge or recover an existing override, then finish the handoff."""
@@ -429,6 +428,7 @@ class TopUpController:
             fault = True
         finally:
             self._charging_confirmed = False
+            self.step_target_soc = None
             try:
                 if goal is None or not self._closed and session.needs_release:
                     await self._release(session)
@@ -441,6 +441,6 @@ class TopUpController:
                     self._resume_after = dt_util.utcnow() + _STOP_BUFFER
                 if fault and self._retry_after is None:
                     self._retry_after = self._resume_after
-                    self.status = "Top-up paused: charge limit or command unconfirmed; retrying"
+                    self.status = "Top-up paused: charging command unconfirmed; retrying"
                 self._task = None
                 self._changed()

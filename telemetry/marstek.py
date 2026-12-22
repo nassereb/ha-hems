@@ -22,7 +22,7 @@ from .entities import fresh_state, read_number
 MARSTEK = "marstek_modbus"
 BATTERY_DEVICES = "battery_devices"
 TOP_UP_MAX_AGE = BATTERY_MAX_AGE
-_TOP_UP_ROLES = {"rs485_control_mode", "force_mode", "max_charge_power"}
+_TOP_UP_ROLES = {"rs485_control_mode", "force_mode"}
 _ROLES = {
     "battery_soc": "sensor",
     "ac_power": "sensor",
@@ -32,7 +32,7 @@ _ROLES = {
     "max_discharge_power": "number",
     "charging_cutoff_capacity": "number",
     "discharging_cutoff_capacity": "number",
-    "charge_to_soc": "number",
+    "set_charge_power": "number",
     "rs485_control_mode": "switch",
     "force_mode": "select",
 }
@@ -42,15 +42,14 @@ _SETTINGS = frozenset(Setting)
 
 @dataclass(frozen=True, slots=True)
 class TopUpControls:
-    """Bound HA entity IDs for RS485 charging, its power ceiling and SOC target.
+    """Bound HA entity IDs for RS485 charging.
 
-    The optional SOC binding may be missing while stop controls remain available.
+    The power binding may be missing while stop controls remain available.
     """
 
     control: str
     mode: str
-    charge_limit: str
-    soc_target: str | None = None
+    power: str | None = None
 
 
 def _setting_value(state: State | None, setting: str) -> str | float | None:
@@ -74,6 +73,8 @@ def roles(hass: HomeAssistant, device_id: str) -> dict[str, str]:
     found: dict[str, list[str]] = {}
     for entity in er.async_entries_for_device(er.async_get(hass), device_id):
         key = entity.translation_key
+        if key == "set_forcible_charge_power":
+            key = "set_charge_power"
         if (
             entity.platform == MARSTEK
             and entity.disabled_by is None
@@ -120,9 +121,10 @@ def _range(state: State | None, unit: str) -> NativeRange | None:
     return NativeRange(low, high, step) if 0 <= low <= high and step > 0 else None
 
 
-def top_up_soc_range(hass: HomeAssistant, controls: TopUpControls, now: datetime) -> NativeRange | None:
-    """The enabled target command's advertised range, from a fresh physical report."""
-    return _range(fresh_state(hass, controls.soc_target, now, TOP_UP_MAX_AGE), "%")
+def forcible_charge_power(hass: HomeAssistant, controls: TopUpControls, watts: int) -> int | None:
+    state = hass.states.get(controls.power) if controls.power is not None else None
+    native = _range(state, "W")
+    return native.below(watts) if native is not None else None
 
 
 class MarstekTelemetry:
@@ -158,8 +160,7 @@ class MarstekTelemetry:
             device: TopUpControls(
                 mapping["rs485_control_mode"],
                 mapping["force_mode"],
-                mapping["max_charge_power"],
-                mapping.get("charge_to_soc"),
+                mapping.get("set_charge_power"),
             )
             for device in self._roles
             if _TOP_UP_ROLES <= (mapping := roles(self._hass, device)).keys()

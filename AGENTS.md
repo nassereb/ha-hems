@@ -6,9 +6,9 @@
 - HEMS is the authority for the battery settings it manages while those controls
   are enabled. HEMS settings and commands take precedence over edits from the
   Marstek app, Home Assistant, and other automations.
-- After grid top-up, return the battery to Self Consumption and set Max Charge
-  Power to 2,500 W, or the highest supported value below it. Use this fixed
-  handoff setting in both normal completion and recovery.
+- For grid top-up, set Forcible Charge Power and select Charge. HEMS stops at
+  the SOC target and returns the battery to Self Consumption. Leave the
+  battery's Max Charge Power setting alone.
 
 ## Releases
 

@@ -58,14 +58,17 @@ Home Assistant's local time. It charges one battery at a time, starting with
 the lowest charge level. The charging power and target default to **800 W**
 and **40%** and can be changed on the HEMS device.
 
-For each battery, expose **Charge to SOC**, **RS485 control mode**,
-**Max charge power**, and **Force mode** in the Marstek integration. On a
-Venus E V3, **Charge to SOC** charges at **Max charge power**, so HEMS lowers
-that setting if it exceeds the requested top-up wattage. HEMS supervises each
-charge and verifies that the battery returns to
-**Self Consumption** before starting another. At handoff, HEMS sets **Max
-charge power** to **2,500 W**, or the highest supported value below it, so the
-grid top-up limit does not carry over to solar charging. [Charging modes](ARCHITECTURE.md#venus-e-charging-modes)
+For each battery, expose **Forcible Charge Power**, **RS485 control mode**, and
+**Force mode** in the Marstek integration. HEMS sets the forcible wattage and
+selects **Charge**. It watches the battery's state of charge, then stops the
+charge at its target and returns the battery to **Self Consumption**. The
+battery's **Max Charge Power** still caps charging and stays at its configured
+value for solar charging. [Charging modes](ARCHITECTURE.md#venus-e-charging-modes)
+
+Before upgrading from **0.8.9** or earlier, use **Stop HEMS** and wait for any
+active top-up to finish handing control back. If an earlier version left the
+battery's **Max Charge Power** at its top-up wattage, set it back to your normal
+solar charging limit in the Marstek integration.
 
 When top-up is enabled, ordinary discharge waits during the charging window
 until all batteries reach the top-up target. It then uses the higher of the

@@ -5,8 +5,8 @@ startup/shutdown listeners and active control tasks.
 """
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
+from homeassistant.core import Event, HomeAssistant
 from homeassistant.exceptions import ConfigEntryError
 
 from .coordinator import HemsCoordinator
@@ -26,6 +26,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: HemsConfigEntry) -> None
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     coordinator.start()
     entry.async_on_unload(coordinator.stop)
+
+    async def stop_on_shutdown(_event: Event) -> None:
+        await coordinator.async_stop()
+
+    entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, stop_on_shutdown))
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: HemsConfigEntry) -> None:

@@ -72,7 +72,7 @@ top-up while monitoring continues.
 | --- | --- |
 | Enable **Automatic management** | The fleet arms ready batteries. Arming requires fresh battery power and charge readings, Self Consumption mode, a range that supports a 0 W cap, and a verified write binding. The coordinator saves the switch as on once at least one battery is armed. The fleet retries other batteries as readings return. |
 | Set **Capacity protection** | The preference defaults to on. It affects discharge planning only while the fleet has armed batteries. The capacity forecast runs independently of this preference. |
-| Enable **Off-peak battery top-up** | The coordinator saves the separate enable choice after `TopUpController` checks RS485 controls for every configured battery. Starting a charge has additional checks, including a usable **Charge to SOC** entity. |
+| Enable **Off-peak battery top-up** | The coordinator saves the separate enable choice after `TopUpController` checks RS485 controls for every configured battery. Starting a charge requires a usable **Forcible Charge Power** entity. |
 | Edit a HEMS number | [number.py](number.py) sends edits to the coordinator. It saves the value and applies it to the forecast or the fleet. The quarter-hour target can change without losing the energy measured so far. |
 | Change meter bindings or battery selection | The config flow reloads with the new bindings and saves both controls as off. |
 
@@ -274,11 +274,12 @@ deadline in the charge request so a charge expires even without another meter
 event. [TopUpController](control/top_up.py) waits for all configured batteries to
 be idle in Self Consumption with zero discharge caps. It picks the battery with
 the lowest state of charge (SOC) and asks a
-[MarstekChargeSession](control/marstek_charge.py) to charge it. Each step is up to
-five percentage points, rounded down to the battery's range and bounded by the
-household target. The configured defaults are **800 W** and **40% SOC**. The
-requested power is fixed for the active step, subject to the battery's native
-ceiling.
+[MarstekChargeSession](control/marstek_charge.py) to charge it. HEMS stops each
+step at an SOC target up to five percentage points above its starting SOC and
+at or below the household target. The configured defaults are **800 W** and
+**40% SOC**. The forcible power setpoint is rounded down to a value the battery
+supports. The battery's configured **Max Charge Power** still limits actual
+charging power.
 
 ```mermaid
 sequenceDiagram
@@ -287,14 +288,11 @@ sequenceDiagram
     participant S as MarstekChargeSession
     participant M as Marstek through Home Assistant
     C->>U: Supply battery state and charge request
-    U->>S: Charge the selected battery toward its step target
-    opt Native charge ceiling is higher than requested power
-        S->>M: Lower and confirm the temporary charge ceiling
-    end
+    U->>S: Begin charging the selected battery at the requested wattage
     S->>M: Enable RS485 and select Standby
-    S->>M: Send native Charge to SOC target
-    M-->>S: Report target and measured AC power
-    loop Until native completion or a stop condition
+    S->>M: Set Forcible Charge Power and select Charge
+    M-->>S: Report force mode and measured AC power
+    loop Until HEMS sees the SOC target or a stop condition
         C->>U: Update battery reports and charge request
         U->>S: Check the target, power, and device controls
         U->>U: Check fleet conditions and deadline
@@ -302,9 +300,6 @@ sequenceDiagram
     U->>S: Release the battery
     S->>M: Select Standby, reassert Self Consumption, turn RS485 off
     M-->>S: Confirm RS485 off, Self Consumption, and idle power
-    opt Max Charge Power differs from the Self Consumption limit
-        S->>M: Set and confirm 2,500 W or the highest supported lower value
-    end
     S-->>U: Confirm handoff
 ```
 
@@ -327,10 +322,9 @@ The Venus E V2 register map describes the same two modes and power settings,
 so the same behavior is expected on V2. The observations above come from the
 V3 hardware test. [Venus E Gen 2 register map](https://modbusconnect.com/configurations/marstek-venus-e-gen1-gen2)
 
-HEMS uses **Charge to SOC** for off-peak top-up. It lowers **Max Charge Power**
-before sending the SOC target if the current ceiling exceeds the requested
-top-up wattage. **Charge to SOC** is a separate command from the battery's
-general charging cutoff. [Modbus register guide](https://www.forwardme.de/wp-content/uploads/2025/04/MODBUS-REGISTER-SPEICHER.pdf#page=3)
+HEMS uses **Force mode → Charge** for off-peak top-up. This lets HEMS choose
+the grid charging wattage while leaving the battery's **Max Charge Power**
+setting in place. HEMS reads SOC and issues the stop. [Modbus register guide](https://www.forwardme.de/wp-content/uploads/2025/04/MODBUS-REGISTER-SPEICHER.pdf#page=3)
 
 ### What ownership means
 
@@ -346,7 +340,7 @@ stateDiagram-v2
     Waiting --> Off: Disabled while idle
     Waiting --> Starting: Window, headroom, and fleet checks pass
     Waiting --> Releasing: Existing RS485 override detected
-    Starting --> Charging: Native target and power confirmed
+    Starting --> Charging: Force mode and power confirmed
     Starting --> Releasing: Pause or fault after a setting change
     Starting --> Waiting: Pause before a setting change
     Charging --> Releasing: Target reached, disabled, or conditions change
@@ -358,16 +352,15 @@ stateDiagram-v2
 
 To end top-up, HEMS selects **Standby**, reasserts **Self Consumption**, then
 turns **RS485 off**. When RS485 is already off and the battery is in Self
-Consumption, HEMS skips the mode commands. HEMS waits for fresh reports of
-**RS485 off**, **Self Consumption**, and **idle AC power** before it sets
-**Max Charge Power** to **2,500 W**, or the highest supported lower value. This allows
-normal solar charging at the supported power after grid top-up.
+Consumption, HEMS skips the mode commands. Fresh reports of **RS485 off**,
+**Self Consumption**, and **idle AC power** confirm the handoff.
 
 On an unconfirmed release, HEMS keeps ownership and retries after 30, 60,
 120, then 300 seconds, continuing at five-minute intervals. The third failure
 raises a Home Assistant notification, which clears on recovery. Retries can
-continue with the switch off. After a reload, enabled top-up can release a
-detected RS485 override and apply the same Self Consumption charge limit.
+continue with the switch off. On unload or orderly Home Assistant shutdown,
+HEMS attempts Standby and RS485 off. After a restart, enabled top-up releases
+any detected RS485 override.
 
 ## Code map
 
@@ -380,7 +373,7 @@ detected RS485 override and apply the same Self Consumption charge limit.
 | [control/discharge_allocation.py](control/discharge_allocation.py) | Turn requested fleet watts into per-battery caps and choose the next safe cap change. |
 | [control/executor.py](control/executor.py), [control/marstek_adapter.py](control/marstek_adapter.py) | Execute and verify a single cap change. The adapter translates device operations into Home Assistant service calls. |
 | [control/top_up.py](control/top_up.py) | Select the next battery to charge, supervise the fleet conditions and deadline, and schedule handoff retries. |
-| [control/marstek_charge.py](control/marstek_charge.py) | Start and confirm native charging on one battery, return it to Self Consumption, and set its normal charge limit. |
+| [control/marstek_charge.py](control/marstek_charge.py) | Start and confirm forcible charging on one battery and return it to Self Consumption. |
 | [control/fleet.py](control/fleet.py) | Own battery selection, balancing, control authority, and confirmed cap ownership. |
 | [settings.py](settings.py) | Validate configured targets and limits. |
 | [sensor.py](sensor.py), [diagnostics.py](diagnostics.py) | Present measurements, controller decisions, and diagnostic context. |
@@ -392,7 +385,7 @@ detected RS485 override and apply the same Self Consumption charge limit.
 | Why is the forecast waiting or stale? | **Capacity risk** and **Live readiness** show the assessment and source age. Follow the meter readings into `CapacityEngine.observe()` to see whether it has a current quarter baseline and sustained power history. |
 | Why did HEMS choose this strategy? | **Battery strategy** shows `decision_reason`, `blockers`, and `planned_targets`. Follow `discharge_goal()` into `allocate_discharge()`. The fleet accounts for top-up ownership when reporting the strategy. |
 | Was a requested limit applied? | **Battery management** shows the pending request, reported limit, and last confirmed limit for each unit. **Battery discharging power** shows measured output. `NativeExecutor._execute()` owns the confirmation logic. |
-| Why is top-up on but idle? | The top-up switch's `status`, `active_charge_power_w`, and `native_target_charge_pct` give charging context. Follow `ChargingPolicy.observe()` for the request or waiting reason and `MarstekChargeSession.release()` for handoff checks. |
+| Why is top-up on but idle? | The top-up switch's `status`, `active_charge_power_w`, and `active_target_charge_pct` give charging context. Follow `ChargingPolicy.observe()` for the request or waiting reason and `MarstekChargeSession.release()` for handoff checks. |
 
 The tests are useful entry points for tracing behavior without a Home Assistant
 installation. They exercise HEMS code with Home Assistant boundaries stubbed.
@@ -403,7 +396,7 @@ installation. They exercise HEMS code with Home Assistant boundaries stubbed.
 | Discharge reserves and native cap allocation | [test_battery_planners.py](tests/test_battery_planners.py) |
 | Top-up versus discharge, partial fleets, and fresh policy checks | [test_pipelines.py](tests/test_pipelines.py) |
 | Control authorization, saved settings, and discharge recovery | [test_fleet.py](tests/test_fleet.py) |
-| Native Charge to SOC, quarter boundaries, and release retries | [test_top_up.py](tests/test_top_up.py) |
+| Forcible charging, HEMS SOC stops, quarter boundaries, and release retries | [test_top_up.py](tests/test_top_up.py) |
 | How a plan, requested limit, confirmed cap, and measured power appear in Home Assistant | [test_sensor.py](tests/test_sensor.py) |
 
 From the repository root, run the suite with Python 3.14.

@@ -78,7 +78,7 @@ class FleetBMS:
             "target_charge_pct": top_up.target_soc,
             "configured_charge_power_w": top_up.configured_charge_w,
             "active_charge_power_w": top_up.charge_w if top_up.engaged else None,
-            "native_target_charge_pct": top_up.native_target_soc,
+            "active_target_charge_pct": top_up.step_target_soc,
         }
 
     def last_readback(self, key: str) -> Battery | None:
@@ -192,10 +192,6 @@ class FleetBMS:
         if change is None:
             return
         if (
-            change.setting == Setting.CHARGE_W
-            and event.context.user_id is None
-            and self._top_up.owns_limit_change(change.battery, change.current)
-        ) or (
             change.setting == Setting.MODE
             and self._top_up.owns_mode_change(change.battery, change.current, event.context)
         ) or self._native.observed_change(change, event.context):
@@ -212,6 +208,7 @@ class FleetBMS:
 
     async def async_close(self) -> None:
         self.close()
+        await self._top_up.async_close()
         await self._native.async_close()
 
     def enable_top_up(self) -> None:

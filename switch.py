@@ -66,7 +66,7 @@ class HouseholdSwitch(CoordinatorEntity[HemsCoordinator], SwitchEntity):
 
 
 class OffPeakTopUpSwitch(CoordinatorEntity[HemsCoordinator], SwitchEntity):
-    """Enable native SOC top-up and show its active battery, target and power.
+    """Enable off-peak top-up and show its active battery, target and power.
 
     Persists the household choice; the top-up controller handles eligibility,
     charging supervision and verified release.
