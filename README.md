@@ -59,11 +59,13 @@ the lowest charge level. The charging power and target default to **800 W**
 and **40%** and can be changed on the HEMS device.
 
 For each battery, expose **Charge to SOC**, **RS485 control mode**,
-**Max charge power**, and **Force mode** in the Marstek integration. HEMS
-supervises each charge and verifies that the battery returns to
+**Max charge power**, and **Force mode** in the Marstek integration. On a
+Venus E V3, **Charge to SOC** charges at **Max charge power**, so HEMS lowers
+that setting if it exceeds the requested top-up wattage. HEMS supervises each
+charge and verifies that the battery returns to
 **Self Consumption** before starting another. At handoff, HEMS sets **Max
 charge power** to **2,500 W**, or the highest supported value below it, so the
-grid top-up limit does not carry over to solar charging.
+grid top-up limit does not carry over to solar charging. [Charging modes](ARCHITECTURE.md#venus-e-charging-modes)
 
 When top-up is enabled, ordinary discharge waits during the charging window
 until all batteries reach the top-up target. It then uses the higher of the

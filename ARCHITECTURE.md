@@ -308,17 +308,29 @@ sequenceDiagram
     S-->>U: Confirm handoff
 ```
 
-`Charge to SOC` starts native charging toward a bounded target using the
-battery's maximum charge power. It is a separate mode from Forcible Charge
-and a separate entity from the general charging cutoff. The session writes
-the target as the final start command and supervises the native stop.
-[Modbus register guide](https://www.forwardme.de/wp-content/uploads/2025/04/MODBUS-REGISTER-SPEICHER.pdf#page=3),
-[Venus E field report](https://www.photovoltaikforum.com/thread/248841-marstek-venus-e-erweitern-zwei-ger%C3%A4te-parallel-anschlie%C3%9Fen-betreiben/?pageNo=11)
-
 A confirmed active step can bridge up to five seconds of missing energy
 evidence just after a quarter boundary, subject to fresh grid and battery
 reports and available headroom. Starting a step requires valid evidence for
 the current quarter.
+
+### Venus E charging modes
+
+A manual test on a Venus E V3 confirmed how each RS485 charging mode uses the
+two power settings.
+
+| Mode | Observed charging power |
+| --- | --- |
+| **Charge to SOC** (`42011`) | Charges at **Max Charge Power** (`44002`, `marstek_venus_modbus_max_charge_power`). The **Forcible Charge Power** setting has no effect in this mode. |
+| **Force mode → Charge** (`42010`) | Uses **Forcible Charge Power** (`42020`, `marstek_venus_modbus_set_forcible_charge_power`), capped by **Max Charge Power** (`44002`). |
+
+The Venus E V2 register map describes the same two modes and power settings,
+so the same behavior is expected on V2. The observations above come from the
+V3 hardware test. [Venus E Gen 2 register map](https://modbusconnect.com/configurations/marstek-venus-e-gen1-gen2)
+
+HEMS uses **Charge to SOC** for off-peak top-up. It lowers **Max Charge Power**
+before sending the SOC target if the current ceiling exceeds the requested
+top-up wattage. **Charge to SOC** is a separate command from the battery's
+general charging cutoff. [Modbus register guide](https://www.forwardme.de/wp-content/uploads/2025/04/MODBUS-REGISTER-SPEICHER.pdf#page=3)
 
 ### What ownership means
 
