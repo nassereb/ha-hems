@@ -22,11 +22,7 @@ from .entities import fresh_state, read_number
 MARSTEK = "marstek_modbus"
 BATTERY_DEVICES = "battery_devices"
 TOP_UP_MAX_AGE = BATTERY_MAX_AGE
-_TOP_UP_ROLES = {
-    "rs485_control_mode": "switch",
-    "set_charge_power": "number",
-    "force_mode": "select",
-}
+_TOP_UP_ROLES = {"rs485_control_mode", "force_mode", "max_charge_power"}
 _ROLES = {
     "battery_soc": "sensor",
     "ac_power": "sensor",
@@ -37,7 +33,8 @@ _ROLES = {
     "charging_cutoff_capacity": "number",
     "discharging_cutoff_capacity": "number",
     "charge_to_soc": "number",
-    **_TOP_UP_ROLES,
+    "rs485_control_mode": "switch",
+    "force_mode": "select",
 }
 _REQUIRED = {"battery_soc", "ac_power", "user_work_mode", "max_charge_power", "max_discharge_power"}
 _SETTINGS = frozenset(Setting)
@@ -51,7 +48,6 @@ class TopUpControls:
     """
 
     control: str
-    power: str
     mode: str
     charge_limit: str
     soc_target: str | None = None
@@ -78,8 +74,6 @@ def roles(hass: HomeAssistant, device_id: str) -> dict[str, str]:
     found: dict[str, list[str]] = {}
     for entity in er.async_entries_for_device(er.async_get(hass), device_id):
         key = entity.translation_key
-        if key == "set_forcible_charge_power":
-            key = "set_charge_power"
         if (
             entity.platform == MARSTEK
             and entity.disabled_by is None
@@ -163,14 +157,12 @@ class MarstekTelemetry:
         return {
             device: TopUpControls(
                 mapping["rs485_control_mode"],
-                mapping["set_charge_power"],
                 mapping["force_mode"],
                 mapping["max_charge_power"],
                 mapping.get("charge_to_soc"),
             )
             for device in self._roles
-            if _TOP_UP_ROLES.keys() | {"max_charge_power"}
-            <= (mapping := roles(self._hass, device)).keys()
+            if _TOP_UP_ROLES <= (mapping := roles(self._hass, device)).keys()
         }
 
     def control_entity(self, device: str, setting: str) -> str | None:

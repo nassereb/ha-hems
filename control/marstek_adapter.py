@@ -7,12 +7,19 @@ from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
-from ..const import DEFAULT_TOP_UP_POWER_W, MAX_TOP_UP_POWER_W, TOP_UP_POWER
+from ..const import DEFAULT_TOP_UP_POWER_W, TOP_UP_POWER
 from ..models.battery import IDLE_W, UNIT_LIMIT_W, Battery, Setting, WorkMode
 from ..models.readings import Reading
 from ..settings import NUMBERS
 from ..telemetry.entities import fresh_state
 from ..telemetry.marstek import TOP_UP_MAX_AGE, MarstekTelemetry, TopUpControls, top_up_soc_range
+
+_SELF_CONSUMPTION_CHARGE_W = 2500
+
+
+def self_consumption_charge_limit(unit: Battery | None) -> int | None:
+    native = unit.capabilities.charge_w if unit is not None else None
+    return native.below(_SELF_CONSUMPTION_CHARGE_W) if native is not None else None
 
 
 class MarstekServiceAdapter:
@@ -56,7 +63,7 @@ class MarstekServiceAdapter:
         service: str,
         *,
         charge_w: int = DEFAULT_TOP_UP_POWER_W,
-        restore_from: int | None = None,
+        resetting_limit: bool = False,
         handover_context: Context | None = None,
         goal_soc: int | None = None,
         **data: Any,
@@ -69,15 +76,14 @@ class MarstekServiceAdapter:
         allowed = (
             (controls.control, "turn_on", {}),
             (controls.control, "turn_off", {}),
-            (controls.power, "set_value", {"value": charge_w}),
             (controls.mode, "select_option", {"option": "standby"}),
         )
         invalid_command = "Unsupported or changed Marstek top-up binding"
         current = self._telemetry.top_up_controls().get(key)
         if (
             current is None
-            or (current.control, current.power, current.mode, current.charge_limit)
-            != (controls.control, controls.power, controls.mode, controls.charge_limit)
+            or (current.control, current.mode, current.charge_limit)
+            != (controls.control, controls.mode, controls.charge_limit)
             or entity == controls.soc_target and current.soc_target != controls.soc_target
         ):
             raise HomeAssistantError(invalid_command)
@@ -126,18 +132,21 @@ class MarstekServiceAdapter:
                     and unit.soc is not None and unit.soc < goal_soc
                     and unit.max_charge_w is not None and 0 < unit.max_charge_w <= charge_w
                 )
-            else:
+            elif resetting_limit:
                 value = data.get("value")
                 permitted = (
                     type(value) is int
+                    and value == self_consumption_charge_limit(unit)
+                    and abs(unit.ac.value) <= IDLE_W
+                )
+            else:
+                value = data.get("value")
+                native = unit.capabilities.charge_w
+                permitted = (
+                    type(value) is int
+                    and 0 < value <= charge_w
+                    and native is not None and native.accepts(value)
                     and unit.ac.value >= -IDLE_W
-                    and unit.capabilities.charge_w is not None
-                    and unit.capabilities.charge_w.accepts(value)
-                    and (
-                        0 < value <= charge_w and restore_from is None
-                        or restore_from == charge_w and unit.max_charge_w == restore_from
-                        and charge_w < value <= MAX_TOP_UP_POWER_W
-                    )
                 )
             if not permitted:
                 raise HomeAssistantError(invalid_command)

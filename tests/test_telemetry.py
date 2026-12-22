@@ -187,7 +187,7 @@ class TelemetryTests(unittest.IsolatedAsyncioTestCase):
     def test_top_up_binds_charge_to_soc_separately_from_general_charge_cutoff(self):
         charging = {
             **ROLES, 'rs485_control_mode': 'switch.renamed_rs485',
-            'force_mode': 'select.renamed_force', 'set_charge_power': 'number.renamed_power',
+            'force_mode': 'select.renamed_force',
             'charge_to_soc': 'number.renamed_target',
             'charging_cutoff_capacity': 'number.renamed_general_cutoff',
         }

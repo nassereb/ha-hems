@@ -1,5 +1,15 @@
 # Repository instructions
 
+## Battery control
+
+- Keep HEMS control code direct, readable, and as small as the behavior allows.
+- HEMS is the authority for the battery settings it manages while those controls
+  are enabled. HEMS settings and commands take precedence over edits from the
+  Marstek app, Home Assistant, and other automations.
+- After grid top-up, return the battery to Self Consumption and set Max Charge
+  Power to 2,500 W, or the highest supported value below it. Use this fixed
+  handoff setting in both normal completion and recovery.
+
 ## Releases
 
 - GitHub Actions builds and publishes release ZIPs through

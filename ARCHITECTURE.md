@@ -291,7 +291,7 @@ sequenceDiagram
     opt Native charge ceiling is higher than requested power
         S->>M: Lower and confirm the temporary charge ceiling
     end
-    S->>M: Enable RS485, select Standby, and set charge power
+    S->>M: Enable RS485 and select Standby
     S->>M: Send native Charge to SOC target
     M-->>S: Report target and measured AC power
     loop Until native completion or a stop condition
@@ -300,20 +300,25 @@ sequenceDiagram
         U->>U: Check fleet conditions and deadline
     end
     U->>S: Release the battery
-    S->>M: Stop if needed and turn RS485 off
+    S->>M: Select Standby, reassert Self Consumption, turn RS485 off
     M-->>S: Confirm RS485 off, Self Consumption, and idle power
-    opt Charge ceiling still matches the temporary value
-        S->>M: Restore and confirm the earlier ceiling
+    opt Max Charge Power differs from the Self Consumption limit
+        S->>M: Set and confirm 2,500 W or the highest supported lower value
     end
     S-->>U: Confirm handoff
 ```
 
-`Charge to SOC` starts native charging toward a bounded target. It is a
-separate entity from the general charging cutoff. The session writes it as
-the final start command and supervises the native stop. A confirmed active
-step can bridge up to five seconds of missing energy evidence just after a
-quarter boundary, subject to fresh grid and battery reports and available
-headroom. Starting a step requires valid evidence for the current quarter.
+`Charge to SOC` starts native charging toward a bounded target using the
+battery's maximum charge power. It is a separate mode from Forcible Charge
+and a separate entity from the general charging cutoff. The session writes
+the target as the final start command and supervises the native stop.
+[Modbus register guide](https://www.forwardme.de/wp-content/uploads/2025/04/MODBUS-REGISTER-SPEICHER.pdf#page=3),
+[Venus E field report](https://www.photovoltaikforum.com/thread/248841-marstek-venus-e-erweitern-zwei-ger%C3%A4te-parallel-anschlie%C3%9Fen-betreiben/?pageNo=11)
+
+A confirmed active step can bridge up to five seconds of missing energy
+evidence just after a quarter boundary, subject to fresh grid and battery
+reports and available headroom. Starting a step requires valid evidence for
+the current quarter.
 
 ### What ownership means
 
@@ -339,20 +344,18 @@ stateDiagram-v2
     Retrying --> Releasing: Retry delay expires
 ```
 
-Release checks **RS485 off**, **Self Consumption**, and **idle measured AC
-power** after settling. An interrupted charge can use Standby to stop first.
-If the direct RS485-off step fails, the fallback confirms Standby and idle
-power, reasserts Self Consumption, then retries RS485-off. The session only
-restores a temporary charge ceiling if the current readback still matches the
-value it set. A newer external setting is preserved.
+To end top-up, HEMS selects **Standby**, reasserts **Self Consumption**, then
+turns **RS485 off**. When RS485 is already off and the battery is in Self
+Consumption, HEMS skips the mode commands. HEMS waits for fresh reports of
+**RS485 off**, **Self Consumption**, and **idle AC power** before it sets
+**Max Charge Power** to **2,500 W**, or the highest supported lower value. This allows
+normal solar charging at the supported power after grid top-up.
 
 On an unconfirmed release, HEMS keeps ownership and retries after 30, 60,
 120, then 300 seconds, continuing at five-minute intervals. The third failure
 raises a Home Assistant notification, which clears on recovery. Retries can
 continue with the switch off. After a reload, enabled top-up can release a
-detected RS485 override from fresh reports. The previous charge ceiling is
-held in memory during the original session, so restart recovery leaves the
-reported ceiling in place.
+detected RS485 override and apply the same Self Consumption charge limit.
 
 ## Code map
 
@@ -365,7 +368,7 @@ reported ceiling in place.
 | [control/discharge_allocation.py](control/discharge_allocation.py) | Turn requested fleet watts into per-battery caps and choose the next safe cap change. |
 | [control/executor.py](control/executor.py), [control/marstek_adapter.py](control/marstek_adapter.py) | Execute and verify a single cap change. The adapter translates device operations into Home Assistant service calls. |
 | [control/top_up.py](control/top_up.py) | Select the next battery to charge, supervise the fleet conditions and deadline, and schedule handoff retries. |
-| [control/marstek_charge.py](control/marstek_charge.py) | Start and confirm native charging on one battery, return it to Self Consumption, and restore its temporary charge ceiling. |
+| [control/marstek_charge.py](control/marstek_charge.py) | Start and confirm native charging on one battery, return it to Self Consumption, and set its normal charge limit. |
 | [control/fleet.py](control/fleet.py) | Own battery selection, balancing, control authority, and confirmed cap ownership. |
 | [settings.py](settings.py) | Validate configured targets and limits. |
 | [sensor.py](sensor.py), [diagnostics.py](diagnostics.py) | Present measurements, controller decisions, and diagnostic context. |

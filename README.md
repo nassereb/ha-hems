@@ -59,9 +59,11 @@ the lowest charge level. The charging power and target default to **800 W**
 and **40%** and can be changed on the HEMS device.
 
 For each battery, expose **Charge to SOC**, **RS485 control mode**,
-**Set charge power**, and **Force mode** in the Marstek integration. HEMS
+**Max charge power**, and **Force mode** in the Marstek integration. HEMS
 supervises each charge and verifies that the battery returns to
-**Self Consumption** before starting another.
+**Self Consumption** before starting another. At handoff, HEMS sets **Max
+charge power** to **2,500 W**, or the highest supported value below it, so the
+grid top-up limit does not carry over to solar charging.
 
 When top-up is enabled, ordinary discharge waits during the charging window
 until all batteries reach the top-up target. It then uses the higher of the

@@ -192,10 +192,7 @@ class TopUpController:
 
     def owns_limit_change(self, key: str, value: str | float) -> bool:
         session = self._session
-        return (
-            session is not None and key == session.key
-            and session.temporary_limit is not None and value in session.temporary_limit
-        )
+        return session is not None and key == session.key and session.owns_limit_change(value)
 
     def owns_mode_change(self, key: str, value: str | float, context: Context) -> bool:
         session = self._session
@@ -304,7 +301,7 @@ class TopUpController:
             for unit in frame.batteries
         )
 
-    def _may_continue(self, key: str | None = None, *, at_target: bool = False) -> bool:
+    def _may_continue(self, key: str | None = None) -> bool:
         frame = self._frame
         now = dt_util.utcnow()
         if (
@@ -317,7 +314,7 @@ class TopUpController:
             return False
         unit = frame.battery(key) if key else None
         target = frame.request.target_soc
-        if not at_target and unit is not None and unit.soc is not None and unit.soc >= target:
+        if unit is not None and unit.soc is not None and unit.soc >= target:
             return False
         native_target = self.native_target_soc
         if native_target is not None and native_target > target:
@@ -333,12 +330,9 @@ class TopUpController:
         request = self._frame.request if self._frame is not None else None
         return request.target_soc if request is not None else self.target_soc
 
-    async def _wait_for_report(self, *, timed: bool = True) -> None:
+    async def _wait_for_report(self) -> None:
         """Wake at the command deadline even if telemetry stops arriving."""
         self._reports.clear()
-        if not timed:
-            await self._reports.wait()
-            return
         now = dt_util.utcnow()
         request = self._frame.request
         deadline = request.deadline(now, starting=False, confirmed=True) if request is not None else None
@@ -348,26 +342,22 @@ class TopUpController:
             except TimeoutError:
                 pass
 
-    async def _wait(
-        self, check: Callable[[], bool], *, session: MarstekChargeSession | None = None,
-        at_target: bool = False,
-    ) -> None:
+    async def _wait(self, check: Callable[[], bool], *, session: MarstekChargeSession | None = None) -> None:
         async with asyncio.timeout(_READ_TIMEOUT):
             while True:
                 if session is not None:
                     session.check_limits()
-                if self._closed or (
-                    session is not None and not self._may_continue(session.key, at_target=at_target)
-                ):
+                if self._closed or session is not None and not self._may_continue(session.key):
                     raise _PauseTopUp
                 if check():
                     return
-                await self._wait_for_report(timed=session is not None and self._charging_confirmed)
+                self._reports.clear()
+                await self._reports.wait()
 
-    async def _notification(self, key: str, message: str | None, *, conflict: bool = False) -> None:
+    async def _notification(self, key: str, message: str | None) -> None:
         """Report persistent faults without allowing alert delivery to block recovery."""
         service = "dismiss" if message is None else "create"
-        data = {"notification_id": f"hems_top_up_{'limit' if conflict else 'release'}_{key}"}
+        data = {"notification_id": f"hems_top_up_release_{key}"}
         if message is not None:
             data.update(title="HEMS battery top-up", message=message)
         if not self._hass.services.has_service("persistent_notification", service):
@@ -394,16 +384,10 @@ class TopUpController:
                                      "Check RS485 and battery settings. HEMS is retrying "
                                      "automatically and will not charge another battery meanwhile.")
 
-    async def _report_limit_conflict(self, key: str, watts: float) -> None:
-        _LOGGER.warning("Preserving charge limit changed outside HEMS for %s: %s W", key, watts)
-        await self._notification(key, "A charge-power limit was changed outside HEMS "
-                                 f"on {self._telemetry.names.get(key, key)}. "
-                                 f"The newer {watts:g} W setting was preserved.", conflict=True)
-
     async def _release(self, session: MarstekChargeSession) -> None:
         self.status = "Releasing RS485 control"
         self._changed()
-        await session.release(self._wait, partial(self._report_limit_conflict, session.key))
+        await session.release(self._wait)
         self._session = None
         self._retry_after = None
         alerted = self._release_failures >= _RELEASE_ALERT_THRESHOLD
@@ -426,10 +410,7 @@ class TopUpController:
         self._charging_confirmed = True
         self.status = "Charging"
         self._changed()
-        while not self._closed:
-            if session.at_target():
-                await wait(session.stopped, at_target=True)
-                break
+        while not self._closed and not session.at_target():
             session.check_active()
             if not self._may_continue(session.key) or not session.charging():
                 break
@@ -451,7 +432,7 @@ class TopUpController:
             try:
                 if goal is None or not self._closed and session.needs_release:
                     await self._release(session)
-                elif not session.override_requested:
+                elif not session.needs_release:
                     self._session = None
             except (HomeAssistantError, TimeoutError, _PauseTopUp) as err:
                 await self._retry_release(session.key, err)
